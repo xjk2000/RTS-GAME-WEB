@@ -1,4 +1,0 @@
-interface:
-  display_name: "RTS Game Studio"
-  short_description: "组织多 Agent 协作开发经典基地建设型 RTS 游戏"
-  default_prompt: "使用 $rts-game-studio 为当前 RTS 开发任务组建角色、拆分工单并定义验收门禁。"

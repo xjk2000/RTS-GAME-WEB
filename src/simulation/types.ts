@@ -1,0 +1,242 @@
+export const TICKS_PER_SECOND = 20;
+export const MAP_SIZE = 96;
+
+export type PlayerId = 1 | 2;
+export type EntityId = number;
+export type DefinitionId =
+  | "core_hub"
+  | "rectifier"
+  | "power_array"
+  | "barracks_pod"
+  | "assembly_dock"
+  | "relay_pylon"
+  | "cutoff_tower"
+  | "anchor_squad"
+  | "line_skiff"
+  | "bulwark_car"
+  | "silt_harvester";
+
+export type EntityKind = "unit" | "building" | "resource" | "construction";
+export type ArmorTag = "personnel" | "light" | "heavy" | "structure" | "utility";
+export type CommandKind =
+  | "move"
+  | "attackMove"
+  | "attackEntity"
+  | "stop"
+  | "gather"
+  | "placeBuilding"
+  | "cancelConstruction"
+  | "enqueueProduction"
+  | "cancelProduction"
+  | "enqueueUpgrade"
+  | "cancelUpgrade"
+  | "setRallyPoint"
+  | "surrender";
+
+export type ResultCode =
+  | "OK"
+  | "NO_SELECTION"
+  | "NOT_OWNED"
+  | "INVALID_TARGET"
+  | "INVALID_PLACEMENT"
+  | "INSUFFICIENT_RESOURCES"
+  | "MISSING_PREREQUISITE"
+  | "NO_PRODUCTION"
+  | "ALREADY_RESEARCHED"
+  | "EMPTY_QUEUE";
+
+export type Vec2 = { x: number; z: number };
+
+export type Command =
+  | { kind: "move"; entityIds: EntityId[]; target: Vec2 }
+  | { kind: "attackMove"; entityIds: EntityId[]; target: Vec2 }
+  | { kind: "attackEntity"; entityIds: EntityId[]; targetId: EntityId }
+  | { kind: "stop"; entityIds: EntityId[] }
+  | { kind: "gather"; entityIds: EntityId[]; targetId: EntityId }
+  | { kind: "placeBuilding"; playerId: PlayerId; buildingId: DefinitionId; at: Vec2 }
+  | { kind: "cancelConstruction"; siteId: EntityId }
+  | { kind: "enqueueProduction"; producerId: EntityId; unitId: DefinitionId }
+  | { kind: "cancelProduction"; producerId: EntityId; queueIndex?: number }
+  | { kind: "enqueueUpgrade"; producerId: EntityId; upgradeId: "reinforced_permit" }
+  | { kind: "cancelUpgrade"; producerId: EntityId; queueIndex?: number }
+  | { kind: "setRallyPoint"; producerId: EntityId; target: Vec2 }
+  | { kind: "surrender"; playerId: PlayerId };
+
+export type CommandEnvelope = {
+  protocolVersion: 1;
+  executeTick: number;
+  playerId: PlayerId;
+  sequence: number;
+  command: Command;
+};
+
+export type WeaponDefinition = {
+  id: string;
+  range: number;
+  cooldownTicks: number;
+  damage: number;
+  multipliers: Record<ArmorTag, number>;
+};
+
+export type EntityDefinition = {
+  id: DefinitionId;
+  label: string;
+  kind: "unit" | "building";
+  cost: number;
+  buildTicks: number;
+  hp: number;
+  armor: ArmorTag;
+  footprint: number;
+  vision: number;
+  speedTicksPerCell?: number;
+  powerSupply?: number;
+  powerDemand?: number;
+  weaponId?: string;
+  canHarvest?: boolean;
+  canProduce?: DefinitionId[];
+  prerequisites?: DefinitionId[];
+};
+
+export type QueueItem = {
+  id: DefinitionId | "reinforced_permit";
+  remainingTicks: number;
+  totalTicks: number;
+  kind: "unit" | "building" | "upgrade";
+  paidCost: number;
+  progressMilli: number;
+};
+
+export type EntityOrder =
+  | { kind: "idle" }
+  | { kind: "move"; target: Vec2; path: Vec2[]; cursor: number }
+  | { kind: "attackMove"; target: Vec2; path: Vec2[]; cursor: number }
+  | { kind: "attack"; targetId: EntityId }
+  | { kind: "gather"; targetId: EntityId; phase: "to_node" | "harvesting" | "to_refinery" | "unloading"; timer: number };
+
+export type Entity = {
+  id: EntityId;
+  defId: DefinitionId | "silt_vein";
+  kind: EntityKind;
+  playerId: PlayerId | 0;
+  x: number;
+  z: number;
+  hp: number;
+  completed: boolean;
+  cargo?: number;
+  resources?: number;
+  cooldown?: number;
+  moveTimer?: number;
+  order: EntityOrder;
+  queue: QueueItem[];
+  rally?: Vec2;
+};
+
+export type PlayerState = {
+  id: PlayerId;
+  resources: number;
+  defeated: boolean;
+  powerSupply: number;
+  powerDemand: number;
+  powerEfficiency: number;
+  sequence: number;
+  upgrades: Record<string, boolean>;
+};
+
+export type MatchResult = "running" | "player1" | "player2" | "draw";
+
+export type SimEvent = {
+  tick: number;
+  ordinal: number;
+  kind: string;
+  sourceId?: EntityId;
+  targetId?: EntityId;
+  resultCode: ResultCode;
+  value?: number;
+  message?: string;
+};
+
+export type AiDecisionRecord = {
+  tick: number;
+  playerId: PlayerId;
+  reason: string;
+  action: string;
+  resourceBalance: number;
+  knownArmyValue: number;
+};
+
+export type DiagnosticsSnapshot = {
+  entityCount: number;
+  unitCount: number;
+  buildingCount: number;
+  resourceNodeCount: number;
+  pathRequests: number;
+  pathSearches: number;
+  pathCacheHits: number;
+  pathCacheSize: number;
+  pathFailures: number;
+  maxPathLength: number;
+  commandsAccepted: number;
+  commandsExecuted: number;
+  longestStepMs: number;
+  lastStepMs: number;
+  aiDecisions: AiDecisionRecord[];
+};
+
+export type TerrainCell = {
+  terrain: "open" | "rock" | "plateau" | "cliff";
+  passable: boolean;
+  buildable: boolean;
+  height: number;
+};
+
+export type GameMap = {
+  id: string;
+  size: number;
+  cells: TerrainCell[];
+  starts: Record<PlayerId, Vec2>;
+};
+
+export type WorldState = {
+  tick: number;
+  seed: number;
+  nextEntityId: number;
+  players: Record<PlayerId, PlayerState>;
+  entities: Map<EntityId, Entity>;
+  events: SimEvent[];
+  explored: Record<PlayerId, Uint8Array>;
+  result: MatchResult;
+  map: GameMap;
+};
+
+export type ReplayCheckpoint = {
+  tick: number;
+  hash: string;
+};
+
+export type CommandReplay = {
+  schemaVersion: 1;
+  simulationVersion: string;
+  seed: number;
+  tickRate: number;
+  finalTick: number;
+  finalResult: MatchResult;
+  finalHash: string;
+  commands: CommandEnvelope[];
+  checkpoints: ReplayCheckpoint[];
+};
+
+export type PlayerViewSnapshot = {
+  tick: number;
+  playerId: PlayerId;
+  resources: number;
+  powerSupply: number;
+  powerDemand: number;
+  powerEfficiency: number;
+  upgrades: Record<string, boolean>;
+  result: MatchResult;
+  visibleCells: Uint8Array;
+  exploredCells: Uint8Array;
+  entities: Entity[];
+  recentEvents: SimEvent[];
+  diagnostics: DiagnosticsSnapshot;
+};

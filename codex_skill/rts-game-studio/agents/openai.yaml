@@ -1,0 +1,4 @@
+interface:
+  display_name: "RTS Game Studio"
+  short_description: "组织多 Agent 与 TaskDoing 看板协作开发基地建设型 RTS"
+  default_prompt: "使用 $rts-game-studio 为当前 RTS 项目组建角色，并通过 TaskDoing 拆分、分派和验收工单。"
