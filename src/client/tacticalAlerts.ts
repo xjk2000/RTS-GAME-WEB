@@ -1,6 +1,6 @@
 import { MAP_SIZE, type Entity, type PlayerViewSnapshot } from "../simulation/types";
 
-export type TacticalAlertKind = "underAttack" | "lowPower" | "victory" | "defeat" | "draw";
+export type TacticalAlertKind = "underAttack" | "enemyWave" | "lowPower" | "victory" | "defeat" | "draw";
 
 export type TacticalAlert = {
   id: string;
@@ -15,6 +15,7 @@ export type TacticalAlert = {
 };
 
 const ATTACK_ALERT_TICKS = 360;
+const ENEMY_WAVE_ALERT_TICKS = 420;
 
 export function deriveTacticalAlerts(snapshot: PlayerViewSnapshot): TacticalAlert[] {
   const entities = new Map(snapshot.entities.map((entity) => [entity.id, entity]));
@@ -40,6 +41,32 @@ export function deriveTacticalAlerts(snapshot: PlayerViewSnapshot): TacticalAler
       z: target.z,
     });
     if (alerts.filter((alert) => alert.kind === "underAttack").length >= 4) break;
+  }
+
+  const incomingWave = [...snapshot.diagnostics.aiDecisions]
+    .reverse()
+    .find(
+      (decision) =>
+        decision.playerId !== snapshot.playerId &&
+        decision.reason === "attack_threshold_met" &&
+        decision.action.startsWith("attack_wave_") &&
+        snapshot.tick - decision.tick >= 0 &&
+        snapshot.tick - decision.tick <= ENEMY_WAVE_ALERT_TICKS,
+    );
+  if (incomingWave) {
+    const hub = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "core_hub");
+    const waveSize = incomingWave.action.match(/^attack_wave_(\d+)$/)?.[1];
+    alerts.push({
+      id: `enemy-wave-${incomingWave.tick}-${incomingWave.action}`,
+      kind: "enemyWave",
+      label: waveSize ? `敌袭集结 · ${waveSize}队` : "敌袭集结",
+      ageTicks: snapshot.tick - incomingWave.tick,
+      targetId: hub?.id,
+      targetKind: hub?.kind,
+      targetDefId: hub?.defId,
+      x: hub?.x,
+      z: hub?.z,
+    });
   }
 
   if (snapshot.powerDemand > snapshot.powerSupply) {
@@ -107,6 +134,9 @@ export function tacticalResponseHint(alert: TacticalAlert) {
   }
   if (alert.kind === "lowPower") {
     return "补发电阵列或暂停高耗电生产，恢复效率。";
+  }
+  if (alert.kind === "enemyWave") {
+    return "敌方主力正在离开基地；集结防守单位并保护主控。";
   }
   if (alert.kind === "victory") return "对局已胜利，可以复盘经济和进攻时机。";
   if (alert.kind === "defeat") return "主控已失效，建议重开并复盘基地防守。";

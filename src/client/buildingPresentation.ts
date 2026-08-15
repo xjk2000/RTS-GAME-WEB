@@ -9,6 +9,8 @@ export type BuildingOverlayKind =
   | "production-exit"
   | "rally-line"
   | "relay-link"
+  | "command-vision"
+  | "tech-unlock"
   | "weapon-range"
   | "low-power-warning";
 
@@ -60,6 +62,12 @@ export function buildingOverlayProfiles(snapshot: PlayerViewSnapshot, entity: En
   }
   if (entity.defId === "relay_pylon") {
     profiles.push({ kind: "relay-link", label: "网络中继线" });
+  }
+  if (entity.defId === "watch_spire") {
+    profiles.push({ kind: "command-vision", label: "指挥视野", radius: def.vision });
+  }
+  if (entity.defId === "tech_foundry") {
+    profiles.push({ kind: "tech-unlock", label: "高级科技解锁" });
   }
   if (def.canProduce?.some((id) => definitions[id].kind === "unit")) {
     profiles.push({ kind: "production-exit", label: "产线出口" });

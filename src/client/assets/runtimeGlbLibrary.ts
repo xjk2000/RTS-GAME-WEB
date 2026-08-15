@@ -135,6 +135,9 @@ function prepareRuntimeAsset(source: THREE.Object3D, item: RuntimeGlbManifestIte
   source.userData.runtimeAssetSource = true;
   source.traverse((child) => {
     child.userData.runtimeAssetSource = true;
+    if (child.userData.aimsAtTarget === true || child.name.toUpperCase().includes("TURRET_AIM")) {
+      child.userData.aimsAtTarget = true;
+    }
     const mesh = child as THREE.Mesh;
     if (!mesh.isMesh) return;
     mesh.castShadow = item.castShadow;

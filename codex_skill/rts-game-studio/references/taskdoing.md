@@ -16,7 +16,7 @@
 
 ## 能力定位
 
-使用 `/Volumes/ORICO/Projects/TaskDoing/bin/td` 作为 RTS Studio 的本地项目台账。除顶层 `--help` 外，CLI 命令返回稳定 JSON；当前接入不依赖 MCP，不要假设存在未验证的 MCP 工具或用聊天消息替代任务状态。
+使用 `/Volumes/WD/projects/TaskDoing/bin/td` 作为 RTS Studio 的本地项目台账。除顶层 `--help` 外，CLI 命令返回稳定 JSON；当前接入不依赖 MCP，不要假设存在未验证的 MCP 工具或用聊天消息替代任务状态。
 
 项目一旦启用 TaskDoing，遵守以下事实源顺序：
 
@@ -53,15 +53,15 @@
 1. 确认 CLI 可执行，并只使用顶层帮助：
 
    ```bash
-   test -x /Volumes/ORICO/Projects/TaskDoing/bin/td
-   /Volumes/ORICO/Projects/TaskDoing/bin/td --help
+   test -x /Volumes/WD/projects/TaskDoing/bin/td
+   /Volumes/WD/projects/TaskDoing/bin/td --help
    ```
 
 2. 由根主 Agent初始化一次数据库并查询现有项目：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td init
-   /Volumes/ORICO/Projects/TaskDoing/bin/td project list
+   /Volumes/WD/projects/TaskDoing/bin/td init
+   /Volumes/WD/projects/TaskDoing/bin/td project list
    ```
 
 3. 比较返回项目的规范化绝对 `root_path`。完全匹配当前项目根目录时复用其项目键；不要把父目录和子目录分别注册为项目。
@@ -69,7 +69,7 @@
 4. 没有匹配项时，先确认项目根目录真实存在，并取得用户确认的短大写项目键和项目名称，再创建。不要自行猜测持久化项目键：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td project create \
+   /Volumes/WD/projects/TaskDoing/bin/td project create \
      --key <PROJECT> \
      --name "<项目名称>" \
      --root "<项目绝对路径>" \
@@ -87,7 +87,7 @@
 根主 Agent先把 Studio 工单转成 TaskDoing 任务。每个任务至少包含一个精确写入范围、一个可观察验收项和一个可执行验证命令；TaskDoing 当前不会在 `ready` 时强制这三类内容非空，因此由 Studio 补足门禁。
 
 ```bash
-/Volumes/ORICO/Projects/TaskDoing/bin/td task create <PROJECT> \
+/Volumes/WD/projects/TaskDoing/bin/td task create <PROJECT> \
   --title "<任务标题>" \
   --description "<目标、非目标与交付>" \
   --priority P1 \
@@ -100,22 +100,22 @@
 在任务仍为 `backlog` 时补齐执行契约：
 
 ```bash
-/Volumes/ORICO/Projects/TaskDoing/bin/td task scope add <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task scope add <TASK> \
   --directory <相对项目根的精确目录> \
   --actor <MAIN_AGENT> \
   --request-id <task>-scope-1
 
-/Volumes/ORICO/Projects/TaskDoing/bin/td task depend add <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task depend add <TASK> \
   --on <DEPENDENCY> \
   --actor <MAIN_AGENT> \
   --request-id <task>-depend-1
 
-/Volumes/ORICO/Projects/TaskDoing/bin/td task acceptance add <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task acceptance add <TASK> \
   --text "<可观察验收结果>" \
   --actor <MAIN_AGENT> \
   --request-id <task>-acceptance-1
 
-/Volumes/ORICO/Projects/TaskDoing/bin/td task verification add <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task verification add <TASK> \
   --command "<精确验证命令>" \
   --actor <MAIN_AGENT> \
   --request-id <task>-verification-1
@@ -126,13 +126,13 @@
 在派发前检查依赖、冲突并冻结任务：
 
 ```bash
-/Volumes/ORICO/Projects/TaskDoing/bin/td conflict check <TASK>
+/Volumes/WD/projects/TaskDoing/bin/td conflict check <TASK>
 
-/Volumes/ORICO/Projects/TaskDoing/bin/td task ready <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task ready <TASK> \
   --actor <MAIN_AGENT> \
   --request-id <task>-ready-v1
 
-/Volumes/ORICO/Projects/TaskDoing/bin/td task show <TASK>
+/Volumes/WD/projects/TaskDoing/bin/td task show <TASK>
 ```
 
 只有依赖已完成、冲突结果可接受且最终 `show` 内容正确时才能分派。
@@ -146,17 +146,17 @@
 你在看板权限上是 Worker，不拥有 ready、acceptance set、return、reclaim 或 complete 权限。
 
 先执行：
-/Volumes/ORICO/Projects/TaskDoing/bin/td task show <TASK>
-/Volumes/ORICO/Projects/TaskDoing/bin/td conflict check <TASK>
-/Volumes/ORICO/Projects/TaskDoing/bin/td task claim <TASK> --agent <WORKER> --request-id <task>-claim-<worker>
-/Volumes/ORICO/Projects/TaskDoing/bin/td task show <TASK>
+/Volumes/WD/projects/TaskDoing/bin/td task show <TASK>
+/Volumes/WD/projects/TaskDoing/bin/td conflict check <TASK>
+/Volumes/WD/projects/TaskDoing/bin/td task claim <TASK> --agent <WORKER> --request-id <task>-claim-<worker>
+/Volumes/WD/projects/TaskDoing/bin/td task show <TASK>
 
 只有 claim 返回 ok=true 后才能修改文件。第二次 show 的 write_scopes、依赖、验收项和验证命令是冻结契约。
 只修改 write_scopes。完成后逐项记录验证结果并 submit，不要 complete。
 若范围、需求、依赖、冲突或工具不明确，停止写入并 block，回报精确证据和所需决定。
 ```
 
-任务号和 Worker ID 必须显式传递，不能让子 Agent 自行选择“看起来相关”的任务。委派提示中的可执行命令必须保留 `/Volumes/ORICO/Projects/TaskDoing/bin/td` 完整路径；即使正文把工具简称为 `td`，也不要把简称放进要求 Worker 执行的命令。
+任务号和 Worker ID 必须显式传递，不能让子 Agent 自行选择“看起来相关”的任务。委派提示中的可执行命令必须保留 `/Volumes/WD/projects/TaskDoing/bin/td` 完整路径；即使正文把工具简称为 `td`，也不要把简称放进要求 Worker 执行的命令。
 
 ## Worker 执行协议
 
@@ -166,7 +166,7 @@
 4. 长任务至少每 5 分钟、且在长时间构建/测试前后发送心跳。当前默认租约为 15 分钟；始终以返回的 `claim_expires_at` 为准：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task heartbeat <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task heartbeat <TASK> \
      --agent <WORKER> \
      --request-id <task>-heartbeat-<worker>-<sequence>
    ```
@@ -174,7 +174,7 @@
 5. 运行任务中列出的每条验证命令。每个 `position` 都记录脱敏结果：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task verification record <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task verification record <TASK> \
      --agent <WORKER> \
      --position 1 \
      --status passed \
@@ -187,7 +187,7 @@
 6. 所有要求满足后提交审核：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task submit <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task submit <TASK> \
      --agent <WORKER> \
      --summary "<改动文件、验证结果、未验证项和残余风险>" \
      --request-id <task>-submit-<worker>-v1
@@ -198,7 +198,7 @@
 阻塞时执行：
 
 ```bash
-/Volumes/ORICO/Projects/TaskDoing/bin/td task block <TASK> \
+/Volumes/WD/projects/TaskDoing/bin/td task block <TASK> \
   --actor <WORKER> \
   --reason "<阻塞类别、证据、当前工作区状态、所需决定和最小恢复方案>" \
   --request-id <task>-block-<worker>-v1
@@ -215,7 +215,7 @@ Worker submit 后，根主 Agent执行：
 3. 从 `task show` 返回的验收项读取真实 position，按位置逐项记录验收结果；下面的 `1` 仅为示例：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task acceptance set <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task acceptance set <TASK> \
      --position 1 \
      --status passed \
      --evidence "<独立验收证据>" \
@@ -226,7 +226,7 @@ Worker submit 后，根主 Agent执行：
 4. 验收失败且原契约不变时退回同一 Worker：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task return <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task return <TASK> \
      --actor <MAIN_AGENT> \
      --reason "<失败证据与需修正项>" \
      --request-id <task>-return-review-1
@@ -237,7 +237,7 @@ Worker submit 后，根主 Agent执行：
 5. 所有验收项 passed、当前已提交执行的所有验证命令均有 passed 记录后，才最终完成：
 
    ```bash
-   /Volumes/ORICO/Projects/TaskDoing/bin/td task complete <TASK> \
+   /Volumes/WD/projects/TaskDoing/bin/td task complete <TASK> \
      --actor <MAIN_AGENT> \
      --evidence "<代码审查、验收和验证证据摘要>" \
      --request-id <task>-complete-v1

@@ -1,12 +1,19 @@
 import { BookOpen, CircleStop, Crosshair, Hammer, Home, Move, Play, Power, RotateCcw, Shield, SlidersHorizontal, Swords, Volume2, VolumeX, X, Zap } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { definitions, weapons } from "./simulation/content";
 import { hashWorld } from "./simulation/hash";
 import { createAlertPreviewSimulation } from "./simulation/scenarios/alertPreviewScenario";
 import { createBuildingGallerySimulation } from "./simulation/scenarios/buildingGalleryScenario";
 import { createCombatPreviewSimulation } from "./simulation/scenarios/combatPreviewScenario";
+import { createCommandPathPreviewSimulation } from "./simulation/scenarios/commandPathPreviewScenario";
+import { createHarvesterWorkPreviewSimulation } from "./simulation/scenarios/harvesterWorkPreviewScenario";
+import { createInfantryActionPreviewSimulation } from "./simulation/scenarios/infantryActionPreviewScenario";
 import { createProductionPreviewSimulation } from "./simulation/scenarios/productionPreviewScenario";
+import { createPressurePreviewSimulation } from "./simulation/scenarios/pressurePreviewScenario";
+import { createTrafficFollowPreviewSimulation } from "./simulation/scenarios/trafficFollowPreviewScenario";
+import { createTrafficPriorityPreviewSimulation } from "./simulation/scenarios/trafficPriorityPreviewScenario";
 import { createUnitReadabilityPreviewSimulation } from "./simulation/scenarios/unitReadabilityPreviewScenario";
+import { createVictoryPreviewSimulation } from "./simulation/scenarios/victoryPreviewScenario";
 import { createSimulation, getSelectedSummary, type SimulationHost } from "./simulation/world";
 import { TICKS_PER_SECOND, type Command, type DefinitionId, type Entity, type EntityId, type MatchResult, type PlayerViewSnapshot, type SimEvent, type Vec2 } from "./simulation/types";
 import {
@@ -30,18 +37,38 @@ import {
 import { buildingVisualSpecFor } from "./client/assets/buildingVisualSpecs";
 import { buildingOverlayLabels, deriveBuildingStateProfile, type BuildingStateProfile } from "./client/buildingPresentation";
 import { deriveMatchGuidance, type GuidanceStep, type MatchGuidance } from "./client/matchGuidance";
+import { minimapPositionPercent, selectedMinimapCommandLines } from "./client/minimapReadability";
 import { alertPositionPercent, deriveTacticalAlerts, edgeIndicatorLabel, edgeIndicatorStyle, tacticalResponseHint, type TacticalAlert } from "./client/tacticalAlerts";
-import { ThreeBattlefield } from "./client/ThreeBattlefield";
 import { selectedUnitReadability, type UnitReadabilityProfile } from "./client/unitReadability";
+
+const ThreeBattlefield = lazy(async () => {
+  const module = await import("./client/ThreeBattlefield");
+  return { default: module.ThreeBattlefield };
+});
 
 const buildingBlueprints = buildingCatalogOrder;
 type BuildingBlueprintId = BuildingCatalogId;
-const productionButtons = ["anchor_squad", "line_skiff", "bulwark_car", "silt_harvester"] as const;
+const buildingGroups = [
+  { id: "base", label: "建筑", ids: ["rectifier", "power_array", "relay_pylon"] as const },
+  { id: "defense", label: "防御", ids: ["cutoff_tower"] as const },
+  { id: "infantry", label: "步兵", ids: ["barracks_pod"] as const },
+  { id: "vehicles", label: "载具", ids: ["assembly_dock"] as const },
+  { id: "tech", label: "科技/升级", ids: ["watch_spire", "tech_foundry"] as const },
+] as const;
+
+const productionGroups = [
+  { id: "infantry", label: "步兵", ids: ["vector_team", "anchor_squad"] as const },
+  { id: "vehicles", label: "载具", ids: ["line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const },
+] as const;
+
+const productionButtons = ["vector_team", "anchor_squad", "line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const;
 type ProductionUnitId = (typeof productionButtons)[number];
 
 const productionMeta: Record<ProductionUnitId, { role: string; counter: string; source: BuildingBlueprintId; icon: string }> = {
+  vector_team: { role: "基础步兵", counter: "克人员/占线", source: "barracks_pod", icon: "personnel" },
   anchor_squad: { role: "反重型人员", counter: "克垒破车", source: "barracks_pod", icon: "personnel" },
   line_skiff: { role: "高速侦察", counter: "克锚枪班", source: "assembly_dock", icon: "skiff" },
+  mantle_tank: { role: "主战装甲", counter: "克轻型/正面战", source: "assembly_dock", icon: "tank" },
   bulwark_car: { role: "重装拆防", counter: "克巡线艇/建筑", source: "assembly_dock", icon: "bulwark" },
   silt_harvester: { role: "资源采集", counter: "经济扩张", source: "assembly_dock", icon: "harvester" },
 };
@@ -55,7 +82,7 @@ export function App() {
   const [blueprint, setBlueprint] = useState<DefinitionId | null>(null);
   const [commandMode, setCommandMode] = useState<"normal" | "attackMove">("normal");
   const [controlGroups, setControlGroups] = useState<Record<string, EntityId[]>>({});
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(() => isInitialPaused());
   const [gameSpeed, setGameSpeed] = useState(1);
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => loadAudioSettings());
   const [audioPanelOpen, setAudioPanelOpen] = useState(false);
@@ -89,8 +116,10 @@ export function App() {
   useEffect(() => {
     let raf = 0;
     let previous = performance.now();
+    let lastSnapshotAt = 0;
     let accumulator = 0;
     const fixedMs = 1000 / TICKS_PER_SECOND;
+    const snapshotFrameMs = 1000 / 20;
     const loop = (now: number) => {
       const delta = Math.min(250, now - previous);
       previous = now;
@@ -102,7 +131,10 @@ export function App() {
           accumulator -= fixedMs;
           steps += 1;
         }
-        if (steps > 0) setSnapshot(simRef.current.snapshot(1));
+        if (steps > 0 && now - lastSnapshotAt >= snapshotFrameMs) {
+          lastSnapshotAt = now;
+          setSnapshot(simRef.current.snapshot(1));
+        }
       }
       raf = requestAnimationFrame(loop);
     };
@@ -128,6 +160,12 @@ export function App() {
     previousAudioStateRef.current = { result: "running", lowPower: false };
     setSnapshot(simRef.current.snapshot(1));
   }, [requestAudio]);
+  const restartPlayableSkirmish = useCallback(() => {
+    if (globalThis.location?.search.includes("scenario=")) {
+      globalThis.history.replaceState(null, "", globalThis.location.pathname);
+    }
+    restart();
+  }, [restart]);
 
   useEffect(() => {
     const processed = processedAudioEventsRef.current;
@@ -195,10 +233,13 @@ export function App() {
 
       if (selectedIds.length === 0) return;
       const selectedProducer = snapshot.entities.find((item) => selectedIds.includes(item.id) && isProducer(item));
+      const selectedUnitIds = snapshot.entities.filter((item) => selectedIds.includes(item.id) && item.playerId === 1 && item.kind === "unit").map((item) => item.id);
       if (entity?.playerId === 2) {
         enqueue({ kind: "attackEntity", entityIds: selectedIds, targetId: entity.id });
       } else if (entity?.kind === "resource") {
         enqueue({ kind: "gather", entityIds: selectedIds, targetId: entity.id });
+      } else if (selectedUnitIds.length > 0) {
+        enqueue({ kind: "move", entityIds: selectedUnitIds, target: position });
       } else if (selectedProducer) {
         enqueue({ kind: "setRallyPoint", producerId: selectedProducer.id, target: position });
       } else {
@@ -241,26 +282,34 @@ export function App() {
     const selectableIds = selectableGuideEntityIds(snapshot, matchGuidance);
     if (selectableIds.length > 0) setSelectedIds(selectableIds);
 
-    const blueprintId = matchGuidance.focus.blueprintIds.find((id) => !blueprintStatus(snapshot, id).disabled);
+    const blueprintId = matchGuidance.focus.blueprintIds.find((id) => blueprintStatus(snapshot, id).kind === "pending");
     setBlueprint(blueprintId ?? null);
     setCommandMode(matchGuidance.current?.id === "destroy_enemy_core" && selectableIds.length > 0 ? "attackMove" : "normal");
     void requestAudio();
   }, [matchGuidance, requestAudio, snapshot]);
 
   return (
-    <main className="app-shell">
-      <ThreeBattlefield
-        map={simRef.current.world.map}
-        snapshot={snapshot}
-        selectedIds={selectedIds}
-        blueprint={blueprint}
-        guidanceFocus={matchGuidance.focus}
-        feedback={{ reducedFlash: audioSettings.reducedFlash, cameraShake: audioSettings.cameraShake }}
-        onWorldClick={handleWorldClick}
-        onBoxSelect={handleBoxSelect}
-      />
+    <main className={buildingManualOpen ? "app-shell manual-open" : "app-shell"} data-testid="app-shell">
+      <Suspense
+        fallback={
+          <div className="battlefield battlefield-loading" data-testid="battlefield-loading" aria-busy="true">
+            <span>战场载入中</span>
+          </div>
+        }
+      >
+        <ThreeBattlefield
+          map={simRef.current.world.map}
+          snapshot={snapshot}
+          selectedIds={selectedIds}
+          blueprint={blueprint}
+          guidanceFocus={matchGuidance.focus}
+          feedback={{ reducedFlash: audioSettings.reducedFlash, cameraShake: audioSettings.cameraShake }}
+          onWorldClick={handleWorldClick}
+          onBoxSelect={handleBoxSelect}
+        />
+      </Suspense>
 
-      <header className="top-hud">
+      <header className="top-hud" data-testid="top-hud">
         <div className="brand-lockup">
           <span className="mark">DA</span>
           <div>
@@ -281,12 +330,12 @@ export function App() {
           label="路径"
           value={`${snapshot.diagnostics.pathSearches}/${snapshot.diagnostics.pathRequests}`}
         />
-        <StatusPill icon={<Shield size={15} />} label="哈希" value={hashWorld(simRef.current.world)} />
+        <StatusPill icon={<Shield size={15} />} label="哈希" value={hashWorld(simRef.current.world)} testId="status-hash" />
         <div className="hud-actions">
           <button type="button" className="icon-button" onClick={() => setPaused((value) => !value)} title={paused ? "继续" : "暂停"}>
             <Play size={17} />
           </button>
-          <button type="button" className="icon-button" onClick={restart} title="重开">
+          <button type="button" className="icon-button" data-testid="restart-button" onClick={restart} title="重开">
             <RotateCcw size={17} />
           </button>
           <select value={gameSpeed} onChange={(event) => setGameSpeed(Number(event.target.value))} aria-label="速度">
@@ -389,13 +438,15 @@ export function App() {
 
       <MissionGuidePanel guidance={matchGuidance} onFocus={focusGuideTarget} />
 
-      <aside className="minimap-panel">
+      <aside className="minimap-panel" data-testid="minimap-panel">
         <MiniMap snapshot={snapshot} selectedIds={selectedIds} alerts={tacticalAlerts} />
       </aside>
 
       <TacticalAlertOverlay alert={primaryTacticalAlert} onFocus={focusTacticalAlert} />
 
-      <aside className="diagnostics-panel">
+      {snapshot.result !== "running" ? <MatchResultPanel snapshot={snapshot} guidance={matchGuidance} onRestart={restartPlayableSkirmish} /> : null}
+
+      <aside className="diagnostics-panel" data-testid="diagnostics-panel">
         <div className="panel-title">
           <Shield size={15} />
           <span>诊断</span>
@@ -406,7 +457,7 @@ export function App() {
           <span>Max ms</span>
           <strong>{snapshot.diagnostics.longestStepMs.toFixed(3)}</strong>
           <span>命令</span>
-          <strong>
+          <strong data-testid="diagnostics-commands">
             {snapshot.diagnostics.commandsExecuted}/{snapshot.diagnostics.commandsAccepted}
           </strong>
           <span>最长路径</span>
@@ -425,7 +476,7 @@ export function App() {
         </div>
       </aside>
 
-      <section className="selection-panel">
+      <section className="selection-panel" data-testid="selection-panel">
         <div className="panel-title">
           <Move size={16} />
           <span>{selectedSummary.label}</span>
@@ -501,46 +552,52 @@ export function App() {
         ) : null}
       </section>
 
-      <section className="command-drawer">
+      <aside className="command-drawer" data-testid="command-drawer" aria-label="建造与生产侧栏">
         <div className="drawer-group blueprint-grid">
           <div className="drawer-label">
             <Home size={15} />
-            建造 · 建筑索引
+            建造侧栏
           </div>
-          {buildingCards.map(({ id, status }) => (
-            <button
-              key={id}
-              type="button"
-              className={["blueprint-card", blueprint === id ? "active" : "", matchGuidance.focus.blueprintIds.includes(id) ? "guided" : "", status.kind]
-                .filter(Boolean)
-                .join(" ")}
-              disabled={status.disabled}
-              title={status.reason}
-              onClick={() => {
-                if (!status.disabled) setBlueprint(id);
-              }}
-            >
-              <span className={`blueprint-glyph ${buildingCatalog[id].icon}`} aria-hidden="true">
-                <span />
-              </span>
-              <span className="blueprint-copy">
-                <span className="blueprint-name">{definitions[id].label}</span>
-                <span className="blueprint-role">
-                  {buildingCatalog[id].role} · {buildingCatalog[id].stage}
-                </span>
-                <span className="blueprint-decision">{buildingCatalog[id].decision}</span>
-                <span className="blueprint-tags">
-                  {blueprintTags(id).map((tag) => (
-                    <small key={tag}>{tag}</small>
-                  ))}
-                </span>
-              </span>
-              <span className="blueprint-side">
-                <strong>{definitions[id].cost === 0 ? "初始" : definitions[id].cost}</strong>
-                <em>{buildTimeText(id)}</em>
-                <em>{blueprint === id ? "放置中" : status.label}</em>
-              </span>
-            </button>
+          {buildingGroups.map((group) => (
+            <section key={group.id} className="side-category">
+              <div className="side-category-label">{group.label}</div>
+              {group.ids.map((id) => {
+                const status = buildingCards.find((card) => card.id === id)?.status ?? blueprintStatus(snapshot, id);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`blueprint-card-${id}`}
+                    className={["blueprint-card", blueprint === id ? "active" : "", matchGuidance.focus.blueprintIds.includes(id) ? "guided" : "", status.kind]
+                      .filter(Boolean)
+                      .join(" ")}
+                    disabled={status.disabled}
+                    title={status.reason}
+                    onClick={() => handleBlueprintClick(id, status, enqueue, setBlueprint)}
+                  >
+                    <span className={`blueprint-glyph ${buildingCatalog[id].icon}`} aria-hidden="true">
+                      <span />
+                    </span>
+                    <span className="blueprint-copy">
+                      <span className="blueprint-name">{definitions[id].label}</span>
+                      <span className="blueprint-role">
+                        {buildingCatalog[id].role} · {buildingCatalog[id].stage}
+                      </span>
+                      <span className="blueprint-tags">
+                        {blueprintTags(id).map((tag) => (
+                          <small key={tag}>{tag}</small>
+                        ))}
+                      </span>
+                    </span>
+                    <span className="blueprint-side">
+                      <strong>{definitions[id].cost}</strong>
+                      <em>{status.progress ?? buildTimeText(id)}</em>
+                      <em>{blueprint === id ? "放置中" : status.label}</em>
+                    </span>
+                  </button>
+                );
+              })}
+            </section>
           ))}
         </div>
         <div className="drawer-group production-grid">
@@ -548,41 +605,59 @@ export function App() {
             <Hammer size={15} />
             生产
           </div>
-          {productionCards.map(({ id, status }) => (
-            <button
-              key={id}
-              type="button"
-              className={["production-card", status.kind, status.selectedSource ? "selected-source" : "", matchGuidance.focus.productionIds.includes(id) ? "guided" : ""]
-                .filter(Boolean)
-                .join(" ")}
-              disabled={status.disabled}
-              title={status.reason}
-              onClick={() => {
-                if (!status.disabled) enqueueProductionForSelection(id, producers, selectedIds, enqueue);
-              }}
-            >
-              <span className={`production-glyph ${productionMeta[id].icon}`} aria-hidden="true">
-                <span />
-              </span>
-              <span className="production-copy">
-                <span className="production-name">{definitions[id].label}</span>
-                <span className="production-role">{productionMeta[id].role}</span>
-                <span className="production-tags">
-                  {productionTags(id).map((tag) => (
-                    <small key={tag}>{tag}</small>
-                  ))}
-                </span>
-              </span>
-              <span className="production-side">
-                <strong>{definitions[id].cost}</strong>
-                <em>{buildTimeText(id)}</em>
-                <em>{status.label}</em>
-              </span>
-            </button>
+          {productionGroups.map((group) => (
+            <section key={group.id} className="side-category">
+              <div className="side-category-label">{group.label}</div>
+              {group.ids.map((id) => {
+                const status = productionCards.find((card) => card.id === id)?.status ?? productionStatus(snapshot, id, selectedIds);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`production-card-${id}`}
+                    className={["production-card", status.kind, status.selectedSource ? "selected-source" : "", matchGuidance.focus.productionIds.includes(id) ? "guided" : ""]
+                      .filter(Boolean)
+                      .join(" ")}
+                    disabled={status.disabled}
+                    title={status.reason}
+                    onClick={() => {
+                      if (!status.disabled) enqueueProductionForSelection(id, producers, selectedIds, enqueue);
+                    }}
+                  >
+                    <span className={`production-glyph ${productionMeta[id].icon}`} aria-hidden="true">
+                      <span />
+                    </span>
+                    <span className="production-copy">
+                      <span className="production-name">{definitions[id].label}</span>
+                      <span className="production-role">{productionMeta[id].role}</span>
+                      <span className="production-tags">
+                        {productionTags(id).map((tag) => (
+                          <small key={tag}>{tag}</small>
+                        ))}
+                      </span>
+                    </span>
+                    <span className="production-side">
+                      <strong>{definitions[id].cost}</strong>
+                      <em>{status.progress ?? buildTimeText(id)}</em>
+                      <em>{status.label}</em>
+                    </span>
+                  </button>
+                );
+              })}
+            </section>
           ))}
           <button
             type="button"
-            className={["production-card", "upgrade", upgradeStatus.kind, upgradeStatus.selectedSource ? "selected-source" : ""].filter(Boolean).join(" ")}
+            data-testid="upgrade-card-reinforced_permit"
+            className={[
+              "production-card",
+              "upgrade",
+              upgradeStatus.kind,
+              upgradeStatus.selectedSource ? "selected-source" : "",
+              matchGuidance.focus.upgradeIds.includes("reinforced_permit") ? "guided" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
             disabled={upgradeStatus.disabled}
             title={upgradeStatus.reason}
             onClick={() => {
@@ -608,7 +683,7 @@ export function App() {
             </span>
           </button>
         </div>
-      </section>
+      </aside>
     </main>
   );
 }
@@ -627,19 +702,68 @@ function createAppSimulation(seed?: number) {
   if (globalThis.location?.search.includes("scenario=combat-preview")) {
     return createCombatPreviewSimulation();
   }
+  if (globalThis.location?.search.includes("scenario=command-path-preview")) {
+    return createCommandPathPreviewSimulation();
+  }
+  if (globalThis.location?.search.includes("scenario=harvester-work-preview")) {
+    return createHarvesterWorkPreviewSimulation();
+  }
+  if (globalThis.location?.search.includes("scenario=infantry-action-preview")) {
+    return createInfantryActionPreviewSimulation();
+  }
   if (globalThis.location?.search.includes("scenario=production-preview")) {
     return createProductionPreviewSimulation();
+  }
+  if (globalThis.location?.search.includes("scenario=pressure-preview")) {
+    return createPressurePreviewSimulation();
+  }
+  if (globalThis.location?.search.includes("scenario=traffic-follow-preview")) {
+    return createTrafficFollowPreviewSimulation();
+  }
+  if (globalThis.location?.search.includes("scenario=traffic-priority-preview")) {
+    return createTrafficPriorityPreviewSimulation();
   }
   if (globalThis.location?.search.includes("scenario=unit-readability-preview")) {
     return createUnitReadabilityPreviewSimulation();
   }
+  if (globalThis.location?.search.includes("scenario=victory-preview")) {
+    return createVictoryPreviewSimulation();
+  }
   return createSimulation(seed);
 }
 
-function MissionGuidePanel({ guidance, onFocus }: { guidance: MatchGuidance; onFocus: () => void }) {
-  const previewSteps = guidance.steps.length > 1 ? guidance.steps.slice(0, 8) : guidance.steps;
+function MatchResultPanel({ snapshot, guidance, onRestart }: { snapshot: PlayerViewSnapshot; guidance: MatchGuidance; onRestart: () => void }) {
+  const units = snapshot.entities.filter((entity) => entity.playerId === snapshot.playerId && entity.kind === "unit").length;
+  const label = snapshot.result === "player1" ? "胜利" : snapshot.result === "player2" ? "失败" : "平局";
   return (
-    <aside className="match-guide-panel" aria-live="polite">
+    <aside className={`match-result-panel ${snapshot.result}`} data-testid="match-result-panel" aria-live="assertive">
+      <div className="panel-title result-title">
+        <Swords size={16} />
+        <span>{label}</span>
+        <small>Tick {snapshot.tick}</small>
+      </div>
+      <strong>{guidance.headline}</strong>
+      <p>{guidance.summary}</p>
+      <div className="result-stats">
+        <span>相壤 {snapshot.resources}</span>
+        <span>单位 {units}</span>
+        <span>完成 {guidance.completedCount}/{guidance.totalCount}</span>
+      </div>
+      <button type="button" className="result-restart" data-testid="result-restart-button" onClick={onRestart}>
+        重开一局
+      </button>
+    </aside>
+  );
+}
+
+function MissionGuidePanel({ guidance, onFocus }: { guidance: MatchGuidance; onFocus: () => void }) {
+  const currentIndex = guidance.current ? guidance.steps.findIndex((step) => step.id === guidance.current?.id) : -1;
+  const previewSteps =
+    guidance.steps.length <= 8 || currentIndex < 8
+      ? guidance.steps.slice(0, 8)
+      : [...guidance.steps.slice(0, 7), guidance.steps[currentIndex]];
+  return (
+    <aside className="match-guide-panel" data-testid="match-guide" aria-live="polite">
       <div className="panel-title guide-title">
         <span>作战目标</span>
         <small>
@@ -661,7 +785,7 @@ function MissionGuidePanel({ guidance, onFocus }: { guidance: MatchGuidance; onF
         <p>{guidance.summary}</p>
         {guidance.current ? <small>{guidance.current.progress}</small> : null}
         <em>{guidance.focus.actionHint}</em>
-        <button type="button" className="guide-focus-action" onClick={onFocus} title="只选择或打开目标，不自动下达采集、建造、生产或攻击命令。">
+        <button type="button" className="guide-focus-action" data-testid="guide-focus-action" onClick={onFocus} title="只选择或打开目标，不自动下达采集、建造、生产或攻击命令。">
           定位/打开目标
         </button>
       </div>
@@ -697,7 +821,7 @@ function BuildingManualPanel({
 }) {
   const stageRows = buildingStageSummaryRows();
   return (
-    <aside className="building-manual-panel" aria-label="建筑手册">
+    <aside className="building-manual-panel" data-testid="building-manual" aria-label="建筑手册">
       <div className="panel-title manual-title">
         <span>建筑手册</span>
         <small>7 座冻结建筑 · 只读说明</small>
@@ -831,6 +955,28 @@ function initialSelectedIds(snapshot: PlayerViewSnapshot) {
     const core = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "core_hub");
     return core ? [core.id] : [];
   }
+  if (globalThis.location?.search.includes("scenario=harvester-work-preview")) {
+    const harvester = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "silt_harvester");
+    return harvester ? [harvester.id] : [];
+  }
+  if (globalThis.location?.search.includes("scenario=infantry-action-preview")) {
+    return snapshot.entities
+      .filter((entity) => entity.playerId === snapshot.playerId && (entity.defId === "vector_team" || entity.defId === "anchor_squad"))
+      .map((entity) => entity.id);
+  }
+  if (globalThis.location?.search.includes("scenario=command-path-preview")) {
+    return snapshot.entities
+      .filter((entity) => entity.playerId === snapshot.playerId && (entity.defId === "line_skiff" || entity.defId === "mantle_tank"))
+      .map((entity) => entity.id);
+  }
+  if (globalThis.location?.search.includes("scenario=traffic-follow-preview")) {
+    const follower = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "line_skiff");
+    return follower ? [follower.id] : [];
+  }
+  if (globalThis.location?.search.includes("scenario=traffic-priority-preview")) {
+    const waiting = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "line_skiff");
+    return waiting ? [waiting.id] : [];
+  }
   if (!globalThis.location?.search.includes("scenario=unit-readability-preview")) return [];
   const unit = snapshot.entities.find((entity) => entity.playerId === snapshot.playerId && entity.defId === "line_skiff");
   return unit ? [unit.id] : [];
@@ -840,9 +986,13 @@ function isScenario(name: string) {
   return globalThis.location?.search.includes(`scenario=${name}`) ?? false;
 }
 
-function StatusPill({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
+function isInitialPaused() {
+  return new URLSearchParams(globalThis.location?.search ?? "").get("paused") === "1";
+}
+
+function StatusPill({ icon, label, value, testId }: { icon: React.ReactNode; label: string; value: string; testId?: string }) {
   return (
-    <div className="status-pill">
+    <div className="status-pill" data-testid={testId}>
       {icon}
       <span>{label}</span>
       <strong>{value}</strong>
@@ -908,7 +1058,7 @@ function BuildingProfilePanel({ entry, entity, stateProfile }: { entry: Building
 
 function UnitReadabilityPanel({ profile, groupCount }: { profile: UnitReadabilityProfile; groupCount: number }) {
   return (
-    <div className={`unit-readability ${profile.riskLevel}`}>
+    <div className={`unit-readability ${profile.riskLevel}`} data-testid="unit-readability">
       <div className="unit-readability-head">
         <strong>{profile.role}</strong>
         <span>
@@ -924,7 +1074,13 @@ function UnitReadabilityPanel({ profile, groupCount }: { profile: UnitReadabilit
         <span>射程</span>
         <em>{profile.range}</em>
         <span>机动</span>
-        <em>{profile.speed}</em>
+        <em>{profile.formationPace ? `${profile.speed} · ${profile.formationPace}` : profile.speed}</em>
+        {profile.navigation ? (
+          <>
+            <span>导航</span>
+            <em>{profile.navigation}</em>
+          </>
+        ) : null}
       </div>
       <div className="unit-readability-tags">
         {profile.tags.map((tag) => (
@@ -964,6 +1120,7 @@ function audioStatusText(status: "locked" | "ready" | "muted" | "unsupported") {
 
 function MiniMap({ snapshot, selectedIds, alerts }: { snapshot: PlayerViewSnapshot; selectedIds: EntityId[]; alerts: TacticalAlert[] }) {
   const dots = snapshot.entities.filter((entity) => entity.kind !== "resource" || (entity.resources ?? 0) > 0);
+  const commandLines = selectedMinimapCommandLines(snapshot, selectedIds);
   return (
     <div className="minimap">
       <div className="minimap-alert-strip" aria-live="polite">
@@ -973,6 +1130,16 @@ function MiniMap({ snapshot, selectedIds, alerts }: { snapshot: PlayerViewSnapsh
           </span>
         ))}
       </div>
+      {commandLines.length > 0 ? (
+        <svg className="minimap-command-lines" viewBox="0 0 96 96" preserveAspectRatio="none" aria-hidden="true">
+          {commandLines.map((line) => (
+            <line key={`${line.id}-${line.kind}`} className={`minimap-command-line ${line.kind}`} x1={line.from.x} y1={line.from.z} x2={line.to.x} y2={line.to.z} />
+          ))}
+        </svg>
+      ) : null}
+      {commandLines.map((line) => (
+        <span key={`${line.id}-${line.kind}-target`} className={`minimap-command-target ${line.kind}`} style={minimapPositionPercent(line.to)} />
+      ))}
       {dots.map((entity) => (
         <span
           key={entity.id}
@@ -1001,7 +1168,7 @@ function TacticalAlertOverlay({ alert, onFocus }: { alert?: TacticalAlert; onFoc
   const label = edgeIndicatorLabel(alert);
   if (style) {
     return (
-      <div className={`edge-alert ${alert.kind}`} style={style} aria-live="polite">
+      <div className={`edge-alert ${alert.kind}`} data-testid="tactical-alert" style={style} aria-live="polite">
         <span className="edge-alert-arrow" />
         <span className="edge-alert-copy">
           <strong>{label}</strong>
@@ -1016,7 +1183,7 @@ function TacticalAlertOverlay({ alert, onFocus }: { alert?: TacticalAlert; onFoc
     );
   }
   return (
-    <div className={`global-alert ${alert.kind}`} aria-live="polite">
+    <div className={`global-alert ${alert.kind}`} data-testid="tactical-alert" aria-live="polite">
       <strong>{label}</strong>
       <small>{tacticalResponseHint(alert)}</small>
     </div>
@@ -1042,6 +1209,20 @@ function enqueueUpgradeForSelection(producers: Entity[], selectedIds: EntityId[]
   if (producer) enqueue({ kind: "enqueueUpgrade", producerId: producer.id, upgradeId: "reinforced_permit" });
 }
 
+function handleBlueprintClick(
+  id: BuildingBlueprintId,
+  status: ReturnType<typeof blueprintStatus>,
+  enqueue: (command: Command) => void,
+  setBlueprint: (id: DefinitionId | null) => void,
+) {
+  if (status.disabled) return;
+  if (status.kind === "pending") {
+    setBlueprint(id);
+    return;
+  }
+  enqueue({ kind: "enqueueBuilding", playerId: 1, buildingId: id });
+}
+
 function canProduce(entity: Entity, id: DefinitionId) {
   if (entity.defId === "silt_vein") return false;
   return definitions[entity.defId].canProduce?.includes(id) ?? false;
@@ -1061,6 +1242,26 @@ function blueprintStatus(snapshot: PlayerViewSnapshot, id: BuildingBlueprintId) 
     return { disabled: true, kind: "locked", label: "初始核心", reason: "主控枢纽是开局核心，本切片不支持重建。" };
   }
   const def = definitions[id];
+  const pending = snapshot.pendingPlacements?.[id] ?? 0;
+  if (pending > 0) {
+    return {
+      disabled: false,
+      kind: "pending",
+      label: pending > 1 ? `待放置×${pending}` : "待放置",
+      reason: `${def.label} 已完成，点击后在建造网络内放置。`,
+      progress: "完成",
+    };
+  }
+  const queued = snapshot.buildingQueue?.find((item) => item.id === id);
+  if (queued) {
+    return {
+      disabled: true,
+      kind: "queued",
+      label: "建造中",
+      reason: `${def.label} 正在主控施工队列中。`,
+      progress: `${Math.round(((queued.totalTicks - queued.remainingTicks) / queued.totalTicks) * 100)}%`,
+    };
+  }
   const missingPrereq = (def.prerequisites ?? []).find((prereq) => !hasCompletedDefinition(snapshot, prereq));
   if (missingPrereq) {
     return {
@@ -1115,6 +1316,9 @@ function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, se
   if (!hasCompletedDefinition(snapshot, sourceId)) {
     return { disabled: true, kind: "locked", label: `缺${sourceLabel}`, reason: `需要先完成 ${sourceLabel}。`, selectedSource };
   }
+  if (id === "bulwark_car" && !hasCompletedDefinition(snapshot, "tech_foundry")) {
+    return { disabled: true, kind: "locked", label: "缺构型所", reason: "需要先完成构型所。", selectedSource };
+  }
   if (id === "bulwark_car" && !snapshot.upgrades.reinforced_permit) {
     return { disabled: true, kind: "locked", label: "缺许可", reason: "需要在装配坞完成重构许可。", selectedSource };
   }
@@ -1126,13 +1330,14 @@ function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, se
   }
 
   const chosen = sources.find((entity) => selectedIds.includes(entity.id)) ?? sources[0];
-  const queued = chosen.queue.some((item) => item.id === id);
+  const queued = chosen.queue.find((item) => item.id === id);
   return {
     disabled: false,
     kind: "ready",
     label: queued ? "排队中" : selectedSource ? "选中产线" : "可生产",
     reason: `${definitions[id].label} 将由 ${sourceLabel} 生产。`,
     selectedSource,
+    progress: queued ? `${Math.round(((queued.totalTicks - queued.remainingTicks) / queued.totalTicks) * 100)}%` : undefined,
   };
 }
 
@@ -1140,6 +1345,9 @@ function reinforcedPermitStatus(snapshot: PlayerViewSnapshot, selectedIds: Entit
   const docks = snapshot.entities.filter((entity) => entity.playerId === snapshot.playerId && entity.defId === "assembly_dock" && entity.completed);
   const selectedSource = docks.some((entity) => selectedIds.includes(entity.id));
   const queued = docks.some((entity) => entity.queue.some((item) => item.id === "reinforced_permit"));
+  if (!hasCompletedDefinition(snapshot, "tech_foundry")) {
+    return { disabled: true, kind: "locked", label: "缺构型所", reason: "需要先完成构型所。", selectedSource };
+  }
   if (snapshot.upgrades.reinforced_permit) {
     return { disabled: true, kind: "locked", label: "已完成", reason: "重构许可已完成。", selectedSource };
   }

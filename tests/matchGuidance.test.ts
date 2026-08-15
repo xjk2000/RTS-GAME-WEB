@@ -35,7 +35,7 @@ describe("match guidance", () => {
     expect(guidance.focus.entityIds).toEqual([1]);
   });
 
-  it("recommends a strike group after the dock is online", () => {
+  it("recommends command and tech buildings before the reinforced permit", () => {
     const snapshot = makeSnapshot([
       building(1, "core_hub"),
       building(2, "rectifier"),
@@ -51,33 +51,17 @@ describe("match guidance", () => {
     const guidance = deriveMatchGuidance(snapshot);
 
     expect(guidance.current).toMatchObject({
-      id: "field_strike_group",
+      id: "build_spire",
       status: "current",
-      progress: "3/4 作战单位",
+      progress: "3600/900 相壤",
     });
-    expect(guidance.focus.productionIds).toEqual(["line_skiff", "anchor_squad"]);
-    expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([6, 7, 10]));
+    expect(guidance.focus.blueprintIds).toEqual(["watch_spire"]);
+    expect(guidance.focus.entityIds).toEqual([8]);
+    expect(guidance.focus.actionHint).toContain("望标塔");
   });
 
-  it("switches to end-of-match review when the result is no longer running", () => {
-    const guidance = deriveMatchGuidance(makeSnapshot([], { result: "player1" }));
-
-    expect(guidance).toMatchObject({
-      headline: "胜利：敌方主控已失效",
-      completedCount: 8,
-      totalCount: 8,
-    });
-    expect(guidance.current).toMatchObject({ progress: "对局结束" });
-    expect(guidance.focus).toMatchObject({
-      entityIds: [],
-      blueprintIds: [],
-      productionIds: [],
-    });
-    expect(guidance.focus.actionHint).toContain("重开");
-  });
-
-  it("focuses own strike units and the enemy core for the attack objective", () => {
-    const snapshot = makeSnapshot([
+  it("returns to strike-group production after the permit is queued or researched", () => {
+    const queuedPermitSnapshot = makeSnapshot([
       building(1, "core_hub"),
       building(2, "rectifier"),
       unit(3, "silt_harvester", { order: { kind: "gather", targetId: 9, phase: "to_node", timer: 0 } }),
@@ -85,17 +69,150 @@ describe("match guidance", () => {
       building(5, "barracks_pod"),
       unit(6, "anchor_squad"),
       unit(7, "anchor_squad"),
-      building(8, "assembly_dock"),
+      building(12, "watch_spire"),
+      building(13, "tech_foundry"),
+      building(8, "assembly_dock", {
+        queue: [
+          {
+            id: "reinforced_permit",
+            kind: "upgrade",
+            remainingTicks: 900,
+            totalTicks: 900,
+            paidCost: 900,
+            progressMilli: 0,
+          },
+        ],
+      }),
       unit(10, "line_skiff"),
-      unit(11, "line_skiff"),
-      enemyBuilding(30, "core_hub"),
     ]);
+    const researchedSnapshot = makeSnapshot(
+      [
+        building(1, "core_hub"),
+        building(2, "rectifier"),
+        unit(3, "silt_harvester", { order: { kind: "gather", targetId: 9, phase: "to_node", timer: 0 } }),
+        building(4, "power_array"),
+        building(5, "barracks_pod"),
+        unit(6, "anchor_squad"),
+        unit(7, "anchor_squad"),
+        building(12, "watch_spire"),
+        building(13, "tech_foundry"),
+        building(8, "assembly_dock"),
+        unit(10, "line_skiff"),
+      ],
+      { upgrades: { reinforced_permit: true } },
+    );
+
+    const queuedGuidance = deriveMatchGuidance(queuedPermitSnapshot);
+    const researchedGuidance = deriveMatchGuidance(researchedSnapshot);
+
+    expect(queuedGuidance.current).toMatchObject({ id: "field_strike_group", status: "current" });
+    expect(queuedGuidance.focus.productionIds).toEqual(["mantle_tank", "line_skiff", "anchor_squad"]);
+    expect(researchedGuidance.current).toMatchObject({ id: "field_strike_group", status: "current" });
+    expect(researchedGuidance.focus.productionIds).toEqual(["bulwark_car", "mantle_tank", "line_skiff", "anchor_squad"]);
+  });
+
+  it("prioritizes restoring power before adding more production pressure", () => {
+    const snapshot = makeSnapshot(
+      [
+        building(1, "core_hub"),
+        building(2, "rectifier"),
+        unit(3, "silt_harvester", { order: { kind: "gather", targetId: 9, phase: "to_node", timer: 0 } }),
+        building(4, "power_array"),
+        building(5, "barracks_pod"),
+        unit(6, "anchor_squad"),
+        unit(7, "anchor_squad"),
+        building(8, "assembly_dock"),
+      ],
+      { powerSupply: 65, powerDemand: 84, powerEfficiency: 773 },
+    );
+
+    const guidance = deriveMatchGuidance(snapshot);
+
+    expect(guidance.current).toMatchObject({
+      id: "restore_power",
+      status: "current",
+      progress: "效率 77% · 65/84",
+    });
+    expect(guidance.phase).toMatchObject({
+      id: "economy",
+      label: "低电恢复",
+    });
+    expect(guidance.focus.blueprintIds).toEqual(["power_array"]);
+    expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([1, 4]));
+    expect(guidance.focus.actionHint).toContain("发电阵列");
+  });
+
+  it("switches to end-of-match review when the result is no longer running", () => {
+    const guidance = deriveMatchGuidance(makeSnapshot([], { result: "player1" }));
+
+    expect(guidance).toMatchObject({
+      headline: "胜利：敌方主控已失效",
+      completedCount: 12,
+      totalCount: 12,
+    });
+    expect(guidance.current).toMatchObject({ progress: "对局结束" });
+    expect(guidance.focus).toMatchObject({
+      entityIds: [],
+      blueprintIds: [],
+      productionIds: [],
+      upgradeIds: [],
+    });
+    expect(guidance.focus.actionHint).toContain("重开");
+  });
+
+  it("focuses own strike units and the enemy core for the attack objective", () => {
+    const snapshot = makeSnapshot(
+      [
+        building(1, "core_hub"),
+        building(2, "rectifier"),
+        unit(3, "silt_harvester", { order: { kind: "gather", targetId: 9, phase: "to_node", timer: 0 } }),
+        building(4, "power_array"),
+        building(5, "barracks_pod"),
+        unit(6, "anchor_squad"),
+        unit(7, "anchor_squad"),
+        building(8, "assembly_dock"),
+        building(12, "watch_spire"),
+        building(13, "tech_foundry"),
+        unit(10, "line_skiff"),
+        unit(11, "line_skiff"),
+        enemyBuilding(30, "core_hub"),
+      ],
+      { upgrades: { reinforced_permit: true } },
+    );
 
     const guidance = deriveMatchGuidance(snapshot);
 
     expect(guidance.current).toMatchObject({ id: "destroy_enemy_core", status: "current" });
     expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([6, 7, 10, 11, 30]));
     expect(guidance.focus.actionHint).toContain("攻击移动");
+  });
+
+  it("keeps the final attack objective active until the match actually ends", () => {
+    const snapshot = makeSnapshot(
+      [
+        building(1, "core_hub"),
+        building(2, "rectifier"),
+        unit(3, "silt_harvester", { order: { kind: "gather", targetId: 9, phase: "to_node", timer: 0 } }),
+        building(4, "power_array"),
+        building(5, "barracks_pod"),
+        unit(6, "anchor_squad"),
+        unit(7, "anchor_squad"),
+        building(8, "assembly_dock"),
+        building(12, "watch_spire"),
+        building(13, "tech_foundry"),
+        unit(10, "line_skiff"),
+        unit(11, "line_skiff"),
+        enemyBuilding(30, "core_hub", { hp: definitions.core_hub.hp / 2 }),
+      ],
+      { upgrades: { reinforced_permit: true } },
+    );
+
+    const guidance = deriveMatchGuidance(snapshot);
+
+    expect(guidance.current).toMatchObject({ id: "destroy_enemy_core", status: "current" });
+    expect(guidance.completedCount).toBeLessThan(guidance.totalCount);
+    expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([6, 7, 10, 11, 30]));
+    expect(guidance.current?.progress).toBe("敌方核心 HP 50%");
   });
 });
 
@@ -184,6 +301,11 @@ function makeSnapshot(entities: Entity[], overrides: Partial<PlayerViewSnapshot>
       pathCacheSize: 0,
       pathFailures: 0,
       maxPathLength: 0,
+      trafficMaxBlockedTicks: 0,
+      trafficDetourSegments: 0,
+      trafficYieldRequests: 0,
+      trafficBlockedUnits: 0,
+      trafficMaxBlockedUnits: 0,
       commandsAccepted: 0,
       commandsExecuted: 0,
       longestStepMs: 0,

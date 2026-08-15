@@ -16,6 +16,8 @@ describe("building catalog", () => {
       "power_array",
       "barracks_pod",
       "assembly_dock",
+      "watch_spire",
+      "tech_foundry",
       "relay_pylon",
       "cutoff_tower",
     ]);
@@ -73,7 +75,8 @@ describe("building catalog", () => {
     }
 
     expect(buildingHandbookFor("assembly_dock").prerequisites).toContain("营备舱");
-    expect(buildingHandbookFor("assembly_dock").produces).toEqual(expect.arrayContaining(["巡线艇", "采析机", "垒破车"]));
+    expect(buildingHandbookFor("assembly_dock").produces).toEqual(expect.arrayContaining(["巡线艇", "采析机", "覆甲车"]));
+    expect(buildingHandbookFor("tech_foundry").unlocks).toContain("垒破车");
     expect(buildingHandbookFor("cutoff_tower").weaponRangeLabel).toBe("射程 8");
     expect(buildingHandbookFor("relay_pylon").clarity.placementRule).toContain("主控网络边缘");
   });
@@ -143,7 +146,7 @@ describe("building catalog", () => {
     const markdown = renderBuildingAssetBriefMarkdown();
 
     expect(markdown).toContain("# Blender 建筑资产交接 Brief");
-    expect(markdown).toContain("当前资产状态 | 7 座冻结建筑均已有 Blender CLI 生成的 `.blend`/`.glb`");
+    expect(markdown).toContain("当前资产状态 | 9 座第一阶段建筑均已有程序化兜底");
     expect(markdown).toContain("## 接入验收清单");
 
     for (const id of buildingCatalogOrder) {
@@ -166,6 +169,8 @@ describe("building catalog", () => {
       power_array: ["power-field"],
       barracks_pod: ["production-exit", "rally-line"],
       assembly_dock: ["production-exit", "rally-line"],
+      watch_spire: ["command-vision"],
+      tech_foundry: ["tech-unlock"],
       relay_pylon: ["construction-network", "relay-link"],
       cutoff_tower: ["weapon-range"],
     };
@@ -265,6 +270,11 @@ function emptyDiagnostics(): DiagnosticsSnapshot {
     pathCacheSize: 0,
     pathFailures: 0,
     maxPathLength: 0,
+    trafficMaxBlockedTicks: 0,
+    trafficDetourSegments: 0,
+    trafficYieldRequests: 0,
+    trafficBlockedUnits: 0,
+    trafficMaxBlockedUnits: 0,
     commandsAccepted: 0,
     commandsExecuted: 0,
     longestStepMs: 0,

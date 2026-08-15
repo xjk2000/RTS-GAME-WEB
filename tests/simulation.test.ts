@@ -7,13 +7,59 @@ import { buildingGalleryOrder, createBuildingGallerySimulation } from "../src/si
 import { hashWorld } from "../src/simulation/hash";
 import { createCombatPreviewSimulation } from "../src/simulation/scenarios/combatPreviewScenario";
 import { createProductionPreviewSimulation } from "../src/simulation/scenarios/productionPreviewScenario";
+import { createPressurePreviewSimulation } from "../src/simulation/scenarios/pressurePreviewScenario";
 import { createUnitReadabilityPreviewSimulation } from "../src/simulation/scenarios/unitReadabilityPreviewScenario";
-import { createSimulation, qaSpawnCompletedUnit, runCommandReplay } from "../src/simulation/world";
+import { createVictoryPreviewSimulation } from "../src/simulation/scenarios/victoryPreviewScenario";
+import { createSimulation, qaSpawnCompletedBuilding, qaSpawnCompletedUnit, runCommandReplay } from "../src/simulation/world";
 
 function entityByDef(sim: ReturnType<typeof createSimulation>, defId: string, playerId = 1) {
   const entity = [...sim.world.entities.values()].find((item) => item.defId === defId && item.playerId === playerId);
   if (!entity) throw new Error(`Missing ${defId} for player ${playerId}`);
   return entity;
+}
+
+function roundedCell(entity: { x: number; z: number }) {
+  return `${Math.round(entity.x)},${Math.round(entity.z)}`;
+}
+
+function footprintCellKeys(entity: { id: number; defId: string; x: number; z: number }) {
+  const footprint = Math.max(1, Math.floor(definitions[entity.defId as keyof typeof definitions]?.footprint ?? 1));
+  const x0 = Math.round(entity.x - Math.floor(footprint / 2));
+  const z0 = Math.round(entity.z - Math.floor(footprint / 2));
+  const cells: string[] = [];
+  for (let z = z0; z < z0 + footprint; z += 1) {
+    for (let x = x0; x < x0 + footprint; x += 1) {
+      cells.push(`${x},${z}`);
+    }
+  }
+  return cells;
+}
+
+function expectNoFootprintOverlap(entities: Array<{ id: number; defId: string; x: number; z: number }>) {
+  const occupied = new Map<string, number>();
+  for (const entity of entities) {
+    for (const cell of footprintCellKeys(entity)) {
+      expect(occupied.get(cell), `${entity.defId}#${entity.id} overlaps ${occupied.get(cell)} at ${cell}`).toBeUndefined();
+      occupied.set(cell, entity.id);
+    }
+  }
+}
+
+function angleDelta(a: number, b: number) {
+  let delta = ((a - b + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (delta < -Math.PI) delta += Math.PI * 2;
+  return Math.abs(delta);
+}
+
+function readyBuilding(sim: ReturnType<typeof createSimulation>, buildingId: keyof typeof definitions, playerId = 1 as const) {
+  sim.enqueue(playerId, { kind: "enqueueBuilding", playerId, buildingId });
+  sim.step(definitions[buildingId].buildTicks + 2);
+}
+
+function buildAndPlace(sim: ReturnType<typeof createSimulation>, buildingId: keyof typeof definitions, at: { x: number; z: number }, playerId = 1 as const) {
+  readyBuilding(sim, buildingId, playerId);
+  sim.enqueue(playerId, { kind: "placeBuilding", playerId, buildingId, at });
+  sim.step();
 }
 
 describe("RTS simulation vertical slice", () => {
@@ -65,6 +111,533 @@ describe("RTS simulation vertical slice", () => {
     expect(snapshot.diagnostics.longestStepMs).toBeGreaterThanOrEqual(0);
   });
 
+  it("advances movement as continuous authoritative motion", () => {
+    const sim = createSimulation(3131);
+    const skiff = entityByDef(sim, "line_skiff");
+    const start = { x: skiff.x, z: skiff.z };
+
+    sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: skiff.x + 6, z: skiff.z } });
+    sim.step();
+
+    const moved = Math.hypot(skiff.x - start.x, skiff.z - start.z);
+    expect(skiff.movement).toBeDefined();
+    expect(skiff.movement?.progressMilli).toBeGreaterThan(0);
+    expect(moved).toBeGreaterThan(0);
+    expect(moved).toBeLessThan(1);
+    expect(skiff.bodyHeading).toEqual(expect.any(Number));
+    expect(skiff.turretHeading).toEqual(expect.any(Number));
+  });
+
+  it("chains path segments without an idle tick between cells", () => {
+    const sim = createSimulation(3137);
+    const skiff = entityByDef(sim, "line_skiff");
+    const speedTicks = definitions.line_skiff.speedTicksPerCell ?? 5;
+    const start = { x: Math.round(skiff.x), z: Math.round(skiff.z) };
+
+    sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: start.x + 2, z: start.z } });
+    sim.step(speedTicks);
+
+    expect({ x: skiff.x, z: skiff.z }).toEqual({ x: start.x + 1, z: start.z });
+    expect(skiff.order.kind).toBe("move");
+    expect(skiff.order.kind === "move" ? skiff.order.cursor : undefined).toBe(1);
+    expect(skiff.movement).toMatchObject({
+      mode: "path",
+      from: { x: start.x + 1, z: start.z },
+      to: { x: start.x + 2, z: start.z },
+      progressMilli: 0,
+      durationTicks: speedTicks,
+    });
+
+    sim.step();
+
+    expect(skiff.movement?.progressMilli).toBeGreaterThan(0);
+    expect(skiff.x).toBeGreaterThan(start.x + 1);
+    expect(skiff.x).toBeLessThan(start.x + 2);
+  });
+
+  it("paces mixed formation moves to the slowest selected unit without slowing solo orders", () => {
+    const formation = createSimulation(3138);
+    formation.world.entities.clear();
+    formation.world.events.length = 0;
+    formation.world.nextEntityId = 1;
+    qaSpawnCompletedBuilding(formation.world, 1, "core_hub", { x: 17, z: 18 });
+    qaSpawnCompletedBuilding(formation.world, 2, "core_hub", { x: 79, z: 76 });
+    const skiff = qaSpawnCompletedUnit(formation.world, 1, "line_skiff", { x: 32, z: 56 });
+    const tank = qaSpawnCompletedUnit(formation.world, 1, "mantle_tank", { x: 35, z: 56 });
+    const pace = definitions.mantle_tank.speedTicksPerCell ?? 9;
+
+    formation.enqueue(1, { kind: "move", entityIds: [skiff.id, tank.id], target: { x: 44, z: 56 } });
+    formation.step();
+
+    expect(skiff.order.kind).toBe("move");
+    expect(tank.order.kind).toBe("move");
+    expect(skiff.order.kind === "move" ? skiff.order.paceTicksPerCell : undefined).toBe(pace);
+    expect(tank.order.kind === "move" ? tank.order.paceTicksPerCell : undefined).toBe(pace);
+    expect(skiff.movement?.durationTicks).toBe(pace);
+
+    const solo = createSimulation(3139);
+    const soloSkiff = entityByDef(solo, "line_skiff");
+    const soloSpeed = definitions.line_skiff.speedTicksPerCell ?? 5;
+    solo.enqueue(1, { kind: "move", entityIds: [soloSkiff.id], target: { x: soloSkiff.x + 2, z: soloSkiff.z } });
+    solo.step();
+
+    expect(soloSkiff.order.kind).toBe("move");
+    expect(soloSkiff.order.kind === "move" ? soloSkiff.order.paceTicksPerCell : undefined).toBeUndefined();
+    expect(soloSkiff.movement?.durationTicks).toBe(soloSpeed);
+  });
+
+  it("grants narrow-pass reservations to slower traffic before faster units with lower ids", () => {
+    const run = () => {
+      const sim = createSimulation(3140);
+      sim.world.entities.clear();
+      sim.world.events.length = 0;
+      sim.world.nextEntityId = 1;
+      qaSpawnCompletedBuilding(sim.world, 1, "core_hub", { x: 17, z: 18 });
+      qaSpawnCompletedBuilding(sim.world, 2, "core_hub", { x: 79, z: 76 });
+      const skiff = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 39, z: 40 });
+      const anchor = qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: 40, z: 39 });
+
+      expect(skiff.id).toBeLessThan(anchor.id);
+
+      sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: 41, z: 40 } });
+      sim.enqueue(1, { kind: "move", entityIds: [anchor.id], target: { x: 40, z: 41 } });
+      sim.step();
+      expectNoFootprintOverlap([skiff, anchor]);
+
+      return {
+        skiffMoving: Boolean(skiff.movement),
+        skiffBlockedTicks: skiff.navigation?.blockedTicks ?? 0,
+        skiffBlockedBy: skiff.navigation?.blockedBy,
+        skiffBlockedReason: skiff.navigation?.blockedReason,
+        anchorId: anchor.id,
+        anchorMovement: anchor.movement
+          ? {
+              mode: anchor.movement.mode,
+              from: anchor.movement.from,
+              to: anchor.movement.to,
+              durationTicks: anchor.movement.durationTicks,
+            }
+          : undefined,
+        hash: hashWorld(sim.world),
+        pathFailures: sim.snapshot(1).diagnostics.pathFailures,
+      };
+    };
+
+    const first = run();
+    const second = run();
+
+    expect(first).toMatchObject({
+      skiffMoving: false,
+      skiffBlockedTicks: 1,
+      skiffBlockedReason: "reservation",
+      anchorMovement: {
+        mode: "path",
+        from: { x: 40, z: 39 },
+        to: { x: 40, z: 40 },
+        durationTicks: definitions.anchor_squad.speedTicksPerCell,
+      },
+      pathFailures: 0,
+    });
+    expect(first.skiffBlockedBy).toBe(first.anchorId);
+    expect(second).toEqual(first);
+  });
+
+  it("turns fixed-front units toward movement and attack targets", () => {
+    const moving = createSimulation(3132);
+    const skiff = entityByDef(moving, "line_skiff");
+    const eastHeading = -Math.PI / 2;
+    const beforeMoveDelta = angleDelta(skiff.bodyHeading ?? 0, eastHeading);
+
+    moving.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: skiff.x + 6, z: skiff.z } });
+    moving.step(8);
+
+    expect(angleDelta(skiff.bodyHeading ?? 0, eastHeading)).toBeLessThan(beforeMoveDelta);
+    expect(skiff.turretHeading).toBe(skiff.bodyHeading);
+
+    const attacking = createSimulation(3133);
+    const bulwark = qaSpawnCompletedUnit(attacking.world, 1, "bulwark_car", { x: 42, z: 56 });
+    const target = qaSpawnCompletedUnit(attacking.world, 2, "anchor_squad", { x: 48, z: 56 });
+    const beforeAttackDelta = angleDelta(bulwark.bodyHeading ?? 0, eastHeading);
+
+    attacking.enqueue(1, { kind: "attackEntity", entityIds: [bulwark.id], targetId: target.id });
+    attacking.step(8);
+
+    expect(angleDelta(bulwark.bodyHeading ?? 0, eastHeading)).toBeLessThan(beforeAttackDelta);
+    expect(bulwark.turretHeading).toBe(bulwark.bodyHeading);
+  });
+
+  it("holds heavy fixed-front fire until the hull is aimed", () => {
+    const sim = createSimulation(3134);
+    const bulwark = qaSpawnCompletedUnit(sim.world, 1, "bulwark_car", { x: 42, z: 56 });
+    const target = qaSpawnCompletedUnit(sim.world, 2, "anchor_squad", { x: 48, z: 56 });
+
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [bulwark.id], targetId: target.id });
+    sim.step();
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === bulwark.id)).toBe(false);
+    expect(target.hp).toBe(definitions.anchor_squad.hp);
+
+    sim.step(8);
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === bulwark.id && event.targetId === target.id)).toBe(true);
+    expect(target.hp).toBeLessThan(definitions.anchor_squad.hp);
+    expect(angleDelta(bulwark.bodyHeading ?? 0, -Math.PI / 2)).toBeLessThan(0.18);
+    expect(bulwark.turretHeading).toBe(bulwark.bodyHeading);
+  });
+
+  it("holds turreted tank fire until the turret is aimed", () => {
+    const sim = createSimulation(3135);
+    const tank = qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 42, z: 56 });
+    const target = qaSpawnCompletedUnit(sim.world, 2, "anchor_squad", { x: 47, z: 56 });
+    const startingBodyHeading = tank.bodyHeading;
+
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [tank.id], targetId: target.id });
+    sim.step();
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === tank.id)).toBe(false);
+    expect(target.hp).toBe(definitions.anchor_squad.hp);
+    expect(tank.bodyHeading).toBe(startingBodyHeading);
+
+    sim.step(8);
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === tank.id && event.targetId === target.id)).toBe(true);
+    expect(target.hp).toBeLessThan(definitions.anchor_squad.hp);
+    expect(angleDelta(tank.turretHeading ?? 0, -Math.PI / 2)).toBeLessThan(0.2);
+  });
+
+  it("uses the same aim gate for idle auto-acquired targets", () => {
+    const sim = createSimulation(3136);
+    const bulwark = qaSpawnCompletedUnit(sim.world, 1, "bulwark_car", { x: 42, z: 56 });
+    const target = qaSpawnCompletedUnit(sim.world, 2, "anchor_squad", { x: 48, z: 56 });
+
+    sim.step();
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === bulwark.id)).toBe(false);
+    expect(target.hp).toBe(definitions.anchor_squad.hp);
+
+    sim.step(8);
+
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === bulwark.id && event.targetId === target.id)).toBe(true);
+    expect(target.hp).toBeLessThan(definitions.anchor_squad.hp);
+  });
+
+  it("sidesteps short-lived traffic blocks instead of hard-repathing every tick", () => {
+    const sim = createSimulation(3232);
+    const skiff = entityByDef(sim, "line_skiff");
+    const start = { x: skiff.x, z: skiff.z };
+    const blocker = qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: Math.round(skiff.x) + 1, z: Math.round(skiff.z) });
+    const target = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: Math.round(skiff.x) + 1, z: Math.round(skiff.z) + 5 });
+    blocker.order = { kind: "attack", targetId: target.id };
+
+    sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: skiff.x + 6, z: skiff.z } });
+    let maxBlockedTicks = 0;
+    let sawDetour = false;
+    for (let tick = 0; tick < 12; tick += 1) {
+      sim.step();
+      maxBlockedTicks = Math.max(maxBlockedTicks, skiff.navigation?.blockedTicks ?? 0);
+      sawDetour ||= skiff.movement?.mode === "detour";
+    }
+
+    expect(maxBlockedTicks).toBeGreaterThan(0);
+    expect(sawDetour).toBe(true);
+    expect(Math.abs(skiff.z - start.z)).toBeGreaterThan(0.1);
+    expect(skiff.order.kind).toBe("move");
+    const diagnostics = sim.snapshot(1).diagnostics;
+    expect(diagnostics.pathFailures).toBe(0);
+    expect(diagnostics.trafficMaxBlockedTicks).toBeGreaterThan(0);
+    expect(diagnostics.trafficDetourSegments).toBeGreaterThan(0);
+  });
+
+  it("waits for a moving friendly blocker instead of detouring around a clearing lane", () => {
+    const run = () => {
+      const sim = createSimulation(3233);
+      const blocker = qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 42, z: 40 });
+      const follower = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 40, z: 40 });
+
+      sim.enqueue(1, { kind: "move", entityIds: [blocker.id], target: { x: 44, z: 40 } });
+      sim.step();
+      expect(blocker.movement).toBeDefined();
+
+      sim.enqueue(1, { kind: "move", entityIds: [follower.id], target: { x: 43, z: 40 } });
+      let sawEarlyDetour = false;
+      for (let tick = 0; tick < 4; tick += 1) {
+        sim.step();
+        sawEarlyDetour ||= follower.movement?.mode === "detour";
+      }
+
+      const duringYield = {
+        blockedBy: follower.navigation?.blockedBy,
+        sawEarlyDetour,
+        x: follower.x,
+        z: follower.z,
+      };
+
+      sim.step(32);
+
+      return {
+        duringYield,
+        finalX: follower.x,
+        finalZ: follower.z,
+        order: follower.order.kind,
+        hash: hashWorld(sim.world),
+        pathFailures: sim.snapshot(1).diagnostics.pathFailures,
+      };
+    };
+
+    const first = run();
+    const second = run();
+
+    expect(first.duringYield).toMatchObject({
+      blockedBy: expect.any(Number),
+      sawEarlyDetour: false,
+      x: 40,
+      z: 40,
+    });
+    expect(first.finalX).toBeGreaterThan(40);
+    expect(first.finalZ).toBe(40);
+    expect(first.pathFailures).toBe(0);
+    expect(second).toEqual(first);
+  });
+
+  it("keeps yielding behind a slow friendly blocker that is still clearing the lane", () => {
+    const run = () => {
+      const sim = createSimulation(32331);
+      sim.world.entities.clear();
+      sim.world.events.length = 0;
+      sim.world.nextEntityId = 1;
+      qaSpawnCompletedBuilding(sim.world, 1, "core_hub", { x: 17, z: 18 });
+      qaSpawnCompletedBuilding(sim.world, 2, "core_hub", { x: 79, z: 76 });
+      const blocker = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 42, z: 40 });
+      const follower = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 41, z: 40 });
+
+      sim.enqueue(1, { kind: "move", entityIds: [blocker.id], target: { x: 43, z: 40 } });
+      sim.step();
+      if (!blocker.movement) throw new Error("Expected blocker to start moving");
+      blocker.movement.durationTicks = 36;
+
+      sim.enqueue(1, { kind: "move", entityIds: [follower.id], target: { x: 42, z: 40 } });
+      let sawDetour = false;
+      let maxBlockedTicks = 0;
+      for (let tick = 0; tick < 18; tick += 1) {
+        sim.step();
+        sawDetour ||= follower.movement?.mode === "detour";
+        maxBlockedTicks = Math.max(maxBlockedTicks, follower.navigation?.blockedTicks ?? 0);
+        expectNoFootprintOverlap([blocker, follower]);
+      }
+
+      return {
+        blockerMoving: Boolean(blocker.movement),
+        followerCell: roundedCell(follower),
+        blockedBy: follower.navigation?.blockedBy,
+        sawDetour,
+        maxBlockedTicks,
+        pathRequests: sim.snapshot(1).diagnostics.pathRequests,
+        pathFailures: sim.snapshot(1).diagnostics.pathFailures,
+        hash: hashWorld(sim.world),
+      };
+    };
+
+    const first = run();
+    const second = run();
+
+    expect(first).toMatchObject({
+      blockerMoving: true,
+        followerCell: "41,40",
+      blockedBy: expect.any(Number),
+      sawDetour: false,
+      pathRequests: 2,
+      pathFailures: 0,
+    });
+    expect(first.maxBlockedTicks).toBeGreaterThan(8);
+    expect(second).toEqual(first);
+  });
+
+  it("asks an idle friendly blocker to yield one safe cell without forcing a detour", () => {
+    const run = () => {
+      const sim = createSimulation(3234);
+      const blocker = qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 41, z: 40 });
+      const follower = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 40, z: 40 });
+
+      sim.enqueue(1, { kind: "move", entityIds: [follower.id], target: { x: 44, z: 40 } });
+      sim.step();
+
+      const blockerYield = structuredClone(blocker.movement);
+      const followerStart = structuredClone(follower.movement);
+      expectNoFootprintOverlap([blocker, follower]);
+
+      for (let tick = 0; tick < 48; tick += 1) {
+        sim.step();
+        expectNoFootprintOverlap([blocker, follower]);
+      }
+      const diagnostics = sim.snapshot(1).diagnostics;
+
+      return {
+        blockerYield,
+        blockerOrder: blocker.order.kind,
+        blockerFinal: roundedCell(blocker),
+        followerStart,
+        followerFinalX: follower.x,
+        followerFinalZ: follower.z,
+        diagnostics: {
+          pathFailures: diagnostics.pathFailures,
+          trafficMaxBlockedTicks: diagnostics.trafficMaxBlockedTicks,
+          trafficDetourSegments: diagnostics.trafficDetourSegments,
+          trafficYieldRequests: diagnostics.trafficYieldRequests,
+          trafficBlockedUnits: diagnostics.trafficBlockedUnits,
+          trafficMaxBlockedUnits: diagnostics.trafficMaxBlockedUnits,
+        },
+        hash: hashWorld(sim.world),
+      };
+    };
+
+    const first = run();
+    const second = run();
+
+    expect(first.blockerYield).toMatchObject({
+      mode: "detour",
+      from: { x: 41, z: 40 },
+    });
+    expect(first.blockerYield?.progressMilli).toBeGreaterThanOrEqual(0);
+    expect(first.blockerYield?.progressMilli).toBeLessThan(1000);
+    expect(Math.hypot((first.blockerYield?.to.x ?? 41) - 41, (first.blockerYield?.to.z ?? 40) - 40)).toBeLessThanOrEqual(Math.SQRT2);
+    expect(first.blockerOrder).toBe("idle");
+    expect(first.blockerFinal).not.toBe("41,40");
+    expect(first.followerStart).toBeUndefined();
+    expect(first.followerFinalX).toBeGreaterThan(41);
+    expect(first.followerFinalZ).toBe(40);
+    expect(first.diagnostics).toMatchObject({
+      pathFailures: 0,
+      trafficBlockedUnits: 0,
+    });
+    expect(first.diagnostics.trafficMaxBlockedTicks).toBeGreaterThan(0);
+    expect(first.diagnostics.trafficYieldRequests).toBeGreaterThanOrEqual(1);
+    expect(first.diagnostics.trafficYieldRequests).toBeLessThanOrEqual(2);
+    expect(first.diagnostics.trafficDetourSegments).toBeGreaterThanOrEqual(first.diagnostics.trafficYieldRequests);
+    expect(first.diagnostics.trafficMaxBlockedUnits).toBeGreaterThan(0);
+    expect(second).toEqual(first);
+  });
+
+  it("does not push combat or harvesting blockers out of the lane", () => {
+    const combat = createSimulation(3235);
+    const combatBlocker = qaSpawnCompletedUnit(combat.world, 1, "vector_team", { x: 41, z: 40 });
+    const combatTarget = qaSpawnCompletedUnit(combat.world, 2, "vector_team", { x: 41, z: 45 });
+    const combatFollower = qaSpawnCompletedUnit(combat.world, 1, "line_skiff", { x: 40, z: 40 });
+    combatBlocker.order = { kind: "attack", targetId: combatTarget.id };
+
+    combat.enqueue(1, { kind: "move", entityIds: [combatFollower.id], target: { x: 44, z: 40 } });
+    combat.step(5);
+
+    expect(combatBlocker.order).toMatchObject({ kind: "attack", targetId: combatTarget.id });
+    expect(combatBlocker.movement).toBeUndefined();
+    expect(combat.snapshot(1).diagnostics.pathFailures).toBe(0);
+
+    const harvest = createSimulation(3236);
+    const harvester = qaSpawnCompletedUnit(harvest.world, 1, "silt_harvester", { x: 41, z: 40 });
+    const node = [...harvest.world.entities.values()].find((entity) => entity.kind === "resource");
+    if (!node) throw new Error("Missing resource node");
+    const harvestFollower = qaSpawnCompletedUnit(harvest.world, 1, "line_skiff", { x: 39, z: 40 });
+    harvester.order = { kind: "gather", targetId: node.id, phase: "harvesting", timer: 50 };
+
+    harvest.enqueue(1, { kind: "move", entityIds: [harvestFollower.id], target: { x: 44, z: 40 } });
+    harvest.step(5);
+
+    expect(harvester.order).toMatchObject({ kind: "gather", targetId: node.id, phase: "harvesting" });
+    expect(harvester.movement).toBeUndefined();
+    expect(harvest.snapshot(1).diagnostics.pathFailures).toBe(0);
+  });
+
+  it("clears stale traffic state for stationary combat, harvesting, unloading, and idle units", () => {
+    const sim = createSimulation(3238);
+    const attacker = qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 42, z: 42 });
+    const target = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 45, z: 42 });
+    attacker.navigation = { blockedTicks: 7, detourCooldownTicks: 2, blockedBy: target.id, yieldUntilTick: sim.world.tick + 8 };
+    attacker.order = { kind: "attack", targetId: target.id };
+
+    sim.step();
+
+    expect(attacker.order).toMatchObject({ kind: "attack", targetId: target.id });
+    expect(attacker.navigation).toMatchObject({ blockedTicks: 0, detourCooldownTicks: 1 });
+    expect(attacker.navigation?.blockedBy).toBeUndefined();
+    expect(attacker.navigation?.yieldUntilTick).toBeUndefined();
+    expect(sim.snapshot(1).diagnostics.trafficBlockedUnits).toBe(0);
+
+    const harvest = createSimulation(3239);
+    const harvester = qaSpawnCompletedUnit(harvest.world, 1, "silt_harvester", { x: 42, z: 42 });
+    const node = [...harvest.world.entities.values()].find((entity) => entity.kind === "resource");
+    if (!node) throw new Error("Missing resource node");
+    harvester.navigation = { blockedTicks: 6, detourCooldownTicks: 3, blockedBy: node.id, yieldUntilTick: harvest.world.tick + 9 };
+    harvester.order = { kind: "gather", targetId: node.id, phase: "harvesting", timer: 10 };
+
+    harvest.step();
+
+    expect(harvester.order).toMatchObject({ kind: "gather", targetId: node.id, phase: "harvesting" });
+    expect(harvester.navigation).toMatchObject({ blockedTicks: 0, detourCooldownTicks: 2 });
+    expect(harvester.navigation?.blockedBy).toBeUndefined();
+    expect(harvester.navigation?.yieldUntilTick).toBeUndefined();
+    expect(harvest.snapshot(1).diagnostics.trafficBlockedUnits).toBe(0);
+
+    harvester.navigation = { blockedTicks: 5, detourCooldownTicks: 4, blockedBy: node.id, yieldUntilTick: harvest.world.tick + 9 };
+    harvester.order = { kind: "gather", targetId: node.id, phase: "unloading", timer: 10 };
+
+    harvest.step();
+
+    expect(harvester.order).toMatchObject({ kind: "gather", targetId: node.id, phase: "unloading" });
+    expect(harvester.navigation).toMatchObject({ blockedTicks: 0, detourCooldownTicks: 3 });
+    expect(harvester.navigation?.blockedBy).toBeUndefined();
+    expect(harvester.navigation?.yieldUntilTick).toBeUndefined();
+    expect(harvest.snapshot(1).diagnostics.trafficBlockedUnits).toBe(0);
+
+    const idle = createSimulation(3240);
+    const skiff = qaSpawnCompletedUnit(idle.world, 1, "line_skiff", { x: 42, z: 42 });
+    skiff.navigation = { blockedTicks: 4, detourCooldownTicks: 2, blockedBy: skiff.id + 1, yieldUntilTick: idle.world.tick + 7 };
+    skiff.order = { kind: "idle" };
+
+    idle.step();
+
+    expect(skiff.order.kind).toBe("idle");
+    expect(skiff.navigation).toMatchObject({ blockedTicks: 0, detourCooldownTicks: 1 });
+    expect(skiff.navigation?.blockedBy).toBeUndefined();
+    expect(skiff.navigation?.yieldUntilTick).toBeUndefined();
+    expect(idle.snapshot(1).diagnostics.trafficBlockedUnits).toBe(0);
+  });
+
+  it("resolves head-on swaps deterministically without overlapping cells", () => {
+    const run = () => {
+      const sim = createSimulation(3333);
+      const left = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 38, z: 38 });
+      const right = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 39, z: 38 });
+      const overlaps: string[] = [];
+      let sawTrafficState = false;
+
+      sim.enqueue(1, { kind: "move", entityIds: [left.id], target: { x: 39, z: 38 } });
+      sim.enqueue(1, { kind: "move", entityIds: [right.id], target: { x: 38, z: 38 } });
+      for (let tick = 0; tick < 160; tick += 1) {
+        sim.step();
+        if (roundedCell(left) === roundedCell(right)) overlaps.push(roundedCell(left));
+        sawTrafficState ||= (left.navigation?.blockedTicks ?? 0) > 0 || (right.navigation?.blockedTicks ?? 0) > 0 || left.movement?.mode === "detour" || right.movement?.mode === "detour";
+      }
+
+      return {
+        hash: hashWorld(sim.world),
+        result: sim.world.result,
+        leftCell: roundedCell(left),
+        rightCell: roundedCell(right),
+        overlaps,
+        sawTrafficState,
+        pathFailures: sim.snapshot(1).diagnostics.pathFailures,
+      };
+    };
+
+    const first = run();
+    const second = run();
+
+    expect(first.overlaps).toHaveLength(0);
+    expect(first.leftCell).not.toBe(first.rightCell);
+    expect(first.sawTrafficState).toBe(true);
+    expect(first.pathFailures).toBe(0);
+    expect(second).toEqual(first);
+  });
+
   it("records AI decisions with locating fields", () => {
     const sim = createSimulation(4040);
     sim.step(80);
@@ -96,6 +669,43 @@ describe("RTS simulation vertical slice", () => {
       value: expect.any(Number),
     });
     expect(sim.snapshot(1).recentEvents).toContainEqual(fire);
+  });
+
+  it("resumes the original attack-move destination after killing an intercept target", () => {
+    const sim = createSimulation(5150);
+    const skiff = entityByDef(sim, "line_skiff");
+    const originalTarget = { x: 45, z: 45 };
+    const target = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: skiff.x + 3, z: skiff.z });
+    target.hp = 1;
+    const startDistance = Math.hypot(skiff.x - originalTarget.x, skiff.z - originalTarget.z);
+
+    sim.enqueue(1, { kind: "attackMove", entityIds: [skiff.id], target: originalTarget });
+    sim.step(2);
+
+    expect(sim.world.entities.has(target.id)).toBe(false);
+    expect(sim.world.events.some((event) => event.kind === "death" && event.sourceId === target.id)).toBe(true);
+    expect(skiff.order).toMatchObject({ kind: "attackMove", target: originalTarget });
+
+    sim.step(12);
+    expect(Math.hypot(skiff.x - originalTarget.x, skiff.z - originalTarget.z)).toBeLessThan(startDistance);
+  });
+
+  it("resumes attack-move when the temporary attack target disappears", () => {
+    const sim = createSimulation(5151);
+    const skiff = entityByDef(sim, "line_skiff");
+    const originalTarget = { x: 45, z: 45 };
+    const target = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: skiff.x + 3, z: skiff.z });
+    target.hp = 999;
+
+    sim.enqueue(1, { kind: "attackMove", entityIds: [skiff.id], target: originalTarget });
+    sim.step();
+    expect(skiff.order).toMatchObject({ kind: "attack", targetId: target.id });
+
+    sim.world.entities.delete(target.id);
+    sim.step();
+
+    expect(skiff.order).toMatchObject({ kind: "attackMove", target: originalTarget });
+    expect(sim.snapshot(1).diagnostics.pathFailures).toBe(0);
   });
 
   it("keeps combat preview emitting recent weapon fire after browser warm-up", () => {
@@ -150,12 +760,30 @@ describe("RTS simulation vertical slice", () => {
     expect(deriveTacticalAlerts(snapshot).some((alert) => alert.kind === "underAttack" && alert.targetKind === "building")).toBe(true);
   });
 
+  it("prepares pressure preview with a visible incoming enemy-wave warning", () => {
+    const sim = createPressurePreviewSimulation();
+    const snapshot = sim.snapshot(1);
+
+    expect(snapshot.diagnostics.aiDecisions.some((decision) => decision.action.startsWith("attack_wave_"))).toBe(true);
+    expect(deriveTacticalAlerts(snapshot).some((alert) => alert.kind === "enemyWave" && alert.label.includes("敌袭集结"))).toBe(true);
+  });
+
   it("prepares unit readability preview with a damaged commanded skiff", () => {
     const sim = createUnitReadabilityPreviewSimulation();
     const skiff = entityByDef(sim, "line_skiff");
 
     expect(skiff.order).toMatchObject({ kind: "attackMove", target: { x: 42, z: 39 } });
     expect(skiff.hp).toBeLessThan(definitions.line_skiff.hp * 0.5);
+  });
+
+  it("prepares victory preview as a real core-destruction win", () => {
+    const sim = createVictoryPreviewSimulation();
+
+    sim.step(80);
+
+    expect(sim.world.result).toBe("player1");
+    expect([...sim.world.entities.values()].some((entity) => entity.playerId === 2 && entity.defId === "core_hub")).toBe(false);
+    expect(sim.world.events.some((event) => event.kind === "death" && event.message === "core_hub")).toBe(true);
   });
 
   it("routes procedural audio cues from non-authoritative snapshots", () => {
@@ -167,8 +795,10 @@ describe("RTS simulation vertical slice", () => {
 
     expect(rejected).toContainEqual({ kind: "commandReject", priority: "high" });
 
-    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 13, z: 24 } });
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
     sim.step(definitions.power_array.buildTicks + 2);
+    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 13, z: 24 } });
+    sim.step();
     const builtSnapshot = sim.snapshot(1);
 
     expect(audioCuesForEvents(builtSnapshot, builtSnapshot.recentEvents).some((cue) => cue.kind === "buildingComplete")).toBe(true);
@@ -203,32 +833,250 @@ describe("RTS simulation vertical slice", () => {
   it("charges resources and completes a valid building order", () => {
     const sim = createSimulation(7);
     const before = sim.world.players[1].resources;
-    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 13, z: 24 } });
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
     sim.step();
     expect(sim.world.players[1].resources).toBe(before - definitions.power_array.cost);
+    expect(sim.world.players[1].buildingQueue[0]).toMatchObject({ id: "power_array", kind: "building" });
 
     sim.step(definitions.power_array.buildTicks + 2);
+    expect(sim.world.players[1].pendingPlacements.power_array).toBe(1);
+    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 13, z: 24 } });
+    sim.step();
     const built = [...sim.world.entities.values()].find((entity) => entity.playerId === 1 && entity.defId === "power_array" && entity.completed);
     expect(built).toBeDefined();
     expect(sim.world.players[1].powerSupply).toBeGreaterThan(30);
   });
 
+  it("rejects invalid building placement without spending resources or creating a site", () => {
+    const sim = createSimulation(70);
+    readyBuilding(sim, "power_array");
+    const beforeResources = sim.world.players[1].resources;
+    const beforeEntityCount = sim.world.entities.size;
+
+    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 15, z: 16 } });
+    sim.step();
+
+    expect(sim.world.events.at(-1)).toMatchObject({
+      kind: "placeBuilding",
+      resultCode: "INVALID_PLACEMENT",
+      message: definitions.power_array.label,
+    });
+    expect(sim.world.players[1].resources).toBe(beforeResources);
+    expect(sim.world.entities.size).toBe(beforeEntityCount);
+    expect(sim.world.players[1].pendingPlacements.power_array).toBe(1);
+    expect(
+      [...sim.world.entities.values()].some((entity) => entity.playerId === 1 && entity.defId === "power_array" && entity.kind === "construction"),
+    ).toBe(false);
+  });
+
+  it("rejects missing prerequisites and resource shortages as observable no-ops", () => {
+    const missingPrereq = createSimulation(71);
+    const missingPrereqResources = missingPrereq.world.players[1].resources;
+
+    missingPrereq.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "assembly_dock" });
+    missingPrereq.step();
+
+    expect(missingPrereq.world.events.at(-1)).toMatchObject({
+      kind: "enqueueBuilding",
+      resultCode: "MISSING_PREREQUISITE",
+      message: definitions.assembly_dock.label,
+    });
+    expect(missingPrereq.world.players[1].resources).toBe(missingPrereqResources);
+    expect([...missingPrereq.world.entities.values()].some((entity) => entity.defId === "assembly_dock")).toBe(false);
+
+    const shortage = createSimulation(72);
+    shortage.world.players[1].resources = definitions.power_array.cost - 1;
+    const beforeEntityCount = shortage.world.entities.size;
+
+    shortage.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
+    shortage.step();
+
+    expect(shortage.world.events.at(-1)).toMatchObject({
+      kind: "enqueueBuilding",
+      resultCode: "INSUFFICIENT_RESOURCES",
+      message: definitions.power_array.label,
+    });
+    expect(shortage.world.players[1].resources).toBe(definitions.power_array.cost - 1);
+    expect(shortage.world.entities.size).toBe(beforeEntityCount);
+  });
+
+  it("rejects invalid unit commands without replacing existing orders", () => {
+    const emptySelection = createSimulation(720);
+    const idleSquad = entityByDef(emptySelection, "anchor_squad");
+    const idleBefore = structuredClone(idleSquad.order);
+
+    emptySelection.enqueue(1, { kind: "move", entityIds: [], target: { x: 44, z: 44 } });
+    emptySelection.step();
+
+    expect(emptySelection.world.events.at(-1)).toMatchObject({
+      kind: "move",
+      resultCode: "NO_SELECTION",
+      message: "没有可用单位",
+    });
+    expect(idleSquad.order).toEqual(idleBefore);
+
+    const attackInvalid = createSimulation(721);
+    const skiff = entityByDef(attackInvalid, "line_skiff");
+    skiff.order = { kind: "move", target: { x: 26, z: 23 }, path: [{ x: 21, z: 23 }], cursor: 0 };
+
+    attackInvalid.enqueue(1, { kind: "attackEntity", entityIds: [skiff.id], targetId: 99999 });
+    attackInvalid.step();
+
+    expect(attackInvalid.world.events.at(-1)).toMatchObject({
+      kind: "attackEntity",
+      resultCode: "INVALID_TARGET",
+      message: "无法攻击目标",
+    });
+    expect(skiff.order).toMatchObject({ kind: "move", target: { x: 26, z: 23 } });
+
+    const gatherInvalid = createSimulation(722);
+    const infantry = entityByDef(gatherInvalid, "vector_team");
+    const node = [...gatherInvalid.world.entities.values()].find((entity) => entity.kind === "resource");
+    if (!node) throw new Error("Missing resource node");
+    const beforeOrder = { ...infantry.order };
+
+    gatherInvalid.enqueue(1, { kind: "gather", entityIds: [infantry.id], targetId: node.id });
+    gatherInvalid.step();
+
+    expect(gatherInvalid.world.events.at(-1)).toMatchObject({
+      kind: "gather",
+      resultCode: "INVALID_TARGET",
+      message: "无法采集目标",
+    });
+    expect(infantry.order).toMatchObject(beforeOrder);
+
+    const moveInvalid = createSimulation(723);
+    const squad = entityByDef(moveInvalid, "anchor_squad");
+    const squadBefore = structuredClone(squad.order);
+
+    moveInvalid.enqueue(1, { kind: "move", entityIds: [squad.id], target: { x: 75, z: 18 } });
+    moveInvalid.step();
+
+    expect(moveInvalid.world.events.at(-1)).toMatchObject({
+      kind: "move",
+      resultCode: "INVALID_TARGET",
+      message: "无法到达目标",
+    });
+    expect(squad.order).toEqual(squadBefore);
+
+    const attackMoveInvalid = createSimulation(724);
+    const harvester = entityByDef(attackMoveInvalid, "silt_harvester");
+    const harvesterNode = [...attackMoveInvalid.world.entities.values()].find((entity) => entity.kind === "resource");
+    if (!harvesterNode) throw new Error("Missing harvester resource node");
+    harvester.order = { kind: "gather", targetId: harvesterNode.id, phase: "to_node", timer: 0 };
+    const harvesterBefore = structuredClone(harvester.order);
+
+    attackMoveInvalid.enqueue(1, { kind: "attackMove", entityIds: [harvester.id], target: { x: harvester.x + 4, z: harvester.z } });
+    attackMoveInvalid.step();
+
+    expect(attackMoveInvalid.world.events.at(-1)).toMatchObject({
+      kind: "attackMove",
+      resultCode: "INVALID_TARGET",
+      message: "无法到达目标",
+    });
+    expect(harvester.order).toEqual(harvesterBefore);
+  });
+
+  it("uses relay pylons to extend construction range without changing existing buildings", () => {
+    const noRelay = createSimulation(73);
+    const farPoint = { x: 29, z: 16 };
+    readyBuilding(noRelay, "cutoff_tower");
+    const noRelayResources = noRelay.world.players[1].resources;
+
+    noRelay.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "cutoff_tower", at: farPoint });
+    noRelay.step();
+
+    expect(noRelay.world.events.at(-1)).toMatchObject({
+      kind: "placeBuilding",
+      resultCode: "INVALID_PLACEMENT",
+      message: definitions.cutoff_tower.label,
+    });
+    expect(noRelay.world.players[1].resources).toBe(noRelayResources);
+
+    const unfinishedRelay = createSimulation(75);
+    unfinishedRelay.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "relay_pylon" });
+    unfinishedRelay.step();
+    unfinishedRelay.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "cutoff_tower" });
+    unfinishedRelay.step(definitions.relay_pylon.buildTicks + definitions.cutoff_tower.buildTicks + 4);
+    const unfinishedResources = unfinishedRelay.world.players[1].resources;
+    unfinishedRelay.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "cutoff_tower", at: farPoint });
+    unfinishedRelay.step();
+
+    expect(unfinishedRelay.world.events.at(-1)).toMatchObject({
+      kind: "placeBuilding",
+      resultCode: "INVALID_PLACEMENT",
+      message: definitions.cutoff_tower.label,
+    });
+    expect(unfinishedRelay.world.players[1].resources).toBe(unfinishedResources);
+
+    const withRelay = createSimulation(74);
+    buildAndPlace(withRelay, "relay_pylon", { x: 26, z: 16 });
+    const relay = entityByDef(withRelay, "relay_pylon");
+    readyBuilding(withRelay, "cutoff_tower");
+    const resourcesAfterRelay = withRelay.world.players[1].resources;
+
+    withRelay.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "cutoff_tower", at: farPoint });
+    withRelay.step();
+
+    expect(withRelay.world.events.at(-1)).toMatchObject({
+      kind: "placeBuilding",
+      resultCode: "OK",
+      message: definitions.cutoff_tower.label,
+    });
+    expect(withRelay.world.players[1].resources).toBe(resourcesAfterRelay);
+    expect(relay.completed).toBe(true);
+    expect(
+      [...withRelay.world.entities.values()].some(
+        (entity) => entity.playerId === 1 && entity.defId === "cutoff_tower" && entity.kind === "building" && entity.x === farPoint.x && entity.z === farPoint.z,
+      ),
+    ).toBe(true);
+  });
+
+  it("prevents isolated relays from opening new construction while existing buildings remain", () => {
+    const sim = createSimulation(76);
+    buildAndPlace(sim, "relay_pylon", { x: 26, z: 16 });
+    buildAndPlace(sim, "cutoff_tower", { x: 29, z: 16 });
+    const tower = entityByDef(sim, "cutoff_tower");
+    const core = entityByDef(sim, "core_hub");
+    readyBuilding(sim, "cutoff_tower");
+    sim.world.entities.delete(core.id);
+    const resourcesBeforeDisconnectedBuild = sim.world.players[1].resources;
+
+    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "cutoff_tower", at: { x: 29, z: 10 } });
+    sim.step();
+
+    expect(sim.world.events.at(-1)).toMatchObject({
+      kind: "placeBuilding",
+      resultCode: "INVALID_PLACEMENT",
+      message: definitions.cutoff_tower.label,
+    });
+    expect(sim.world.players[1].resources).toBe(resourcesBeforeDisconnectedBuild);
+    expect(sim.world.entities.get(tower.id)).toMatchObject({
+      defId: "cutoff_tower",
+      completed: true,
+      playerId: 1,
+    });
+  });
+
   it("refunds active construction and production cancellation deterministically", () => {
     const sim = createSimulation(77);
     const startingResources = sim.world.players[1].resources;
-    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 13, z: 24 } });
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
     sim.step(50);
-    const site = [...sim.world.entities.values()].find((entity) => entity.playerId === 1 && entity.defId === "power_array" && entity.kind === "construction");
-    if (!site) throw new Error("Missing construction site");
-
-    sim.enqueue(1, { kind: "cancelConstruction", siteId: site.id });
+    sim.enqueue(1, { kind: "cancelBuilding", playerId: 1, buildingId: "power_array" });
     sim.step();
-    expect(sim.world.entities.get(site.id)).toBeUndefined();
+    expect(sim.world.players[1].buildingQueue).toHaveLength(0);
     expect(sim.world.players[1].resources).toBeGreaterThan(startingResources - definitions.power_array.cost);
     expect(sim.world.players[1].resources).toBeLessThan(startingResources);
 
-    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "barracks_pod", at: { x: 13, z: 24 } });
-    sim.step(definitions.barracks_pod.buildTicks + 2);
+    readyBuilding(sim, "power_array");
+    const beforeReadyCancel = sim.world.players[1].resources;
+    sim.enqueue(1, { kind: "cancelBuilding", playerId: 1, buildingId: "power_array" });
+    sim.step();
+    expect(sim.world.players[1].pendingPlacements.power_array).toBe(0);
+    expect(sim.world.players[1].resources).toBe(beforeReadyCancel + definitions.power_array.cost);
+
+    buildAndPlace(sim, "barracks_pod", { x: 12, z: 12 });
     const barracks = entityByDef(sim, "barracks_pod");
     const beforeProduction = sim.world.players[1].resources;
     sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId: "anchor_squad" });
@@ -241,18 +1089,15 @@ describe("RTS simulation vertical slice", () => {
 
   it("slows production progress when power is short", () => {
     const fullPower = createSimulation(10);
-    fullPower.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "power_array", at: { x: 10, z: 16 } });
-    fullPower.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "barracks_pod", at: { x: 13, z: 24 } });
-    fullPower.step(definitions.barracks_pod.buildTicks + definitions.power_array.buildTicks + 10);
+    buildAndPlace(fullPower, "power_array", { x: 10, z: 16 });
+    buildAndPlace(fullPower, "barracks_pod", { x: 7, z: 15 });
     const poweredBarracks = entityByDef(fullPower, "barracks_pod");
     fullPower.enqueue(1, { kind: "enqueueProduction", producerId: poweredBarracks.id, unitId: "anchor_squad" });
     fullPower.step(101);
 
     const lowPower = createSimulation(11);
-    lowPower.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "barracks_pod", at: { x: 13, z: 24 } });
-    lowPower.step(definitions.barracks_pod.buildTicks + 2);
-    lowPower.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "assembly_dock", at: { x: 8, z: 18 } });
-    lowPower.step(definitions.assembly_dock.buildTicks + 2);
+    buildAndPlace(lowPower, "barracks_pod", { x: 13, z: 24 });
+    buildAndPlace(lowPower, "assembly_dock", { x: 8, z: 18 });
     expect(entityByDef(lowPower, "assembly_dock").completed).toBe(true);
     const weakBarracks = entityByDef(lowPower, "barracks_pod");
     expect(lowPower.world.players[1].powerEfficiency).toBeLessThan(1000);
@@ -264,8 +1109,7 @@ describe("RTS simulation vertical slice", () => {
 
   it("uses rally points for newly produced units", () => {
     const sim = createSimulation(88);
-    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "barracks_pod", at: { x: 13, z: 24 } });
-    sim.step(definitions.barracks_pod.buildTicks + 2);
+    buildAndPlace(sim, "barracks_pod", { x: 13, z: 24 });
     const barracks = entityByDef(sim, "barracks_pod");
     sim.enqueue(1, { kind: "setRallyPoint", producerId: barracks.id, target: { x: 30, z: 20 } });
     sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId: "anchor_squad" });
@@ -276,6 +1120,101 @@ describe("RTS simulation vertical slice", () => {
 
     expect(produced.order.kind).toBe("move");
     expect(produced.order.kind === "move" ? produced.order.target : undefined).toEqual({ x: 30, z: 20 });
+  });
+
+  it("assigns distinct formation targets for multi-unit move commands", () => {
+    const sim = createSimulation(909);
+    const units = ["vector_team", "anchor_squad", "line_skiff"].map((id) => entityByDef(sim, id));
+
+    sim.enqueue(1, { kind: "move", entityIds: units.map((unit) => unit.id), target: { x: 44, z: 42 } });
+    sim.step(700);
+
+    const cells = new Set(units.map((unit) => `${unit.x},${unit.z}`));
+    expect(cells.size).toBe(units.length);
+    for (const unit of units) {
+      expect(Math.hypot(unit.x - 44, unit.z - 42)).toBeLessThanOrEqual(4);
+    }
+  });
+
+  it("assigns footprint-spaced formation slots for mixed unit move commands", () => {
+    const sim = createSimulation(911);
+    const units = [
+      qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 40, z: 56 }),
+      qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 43, z: 56 }),
+      qaSpawnCompletedUnit(sim.world, 1, "silt_harvester", { x: 46, z: 56 }),
+      qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: 49, z: 56 }),
+    ];
+
+    sim.enqueue(1, { kind: "move", entityIds: units.map((unit) => unit.id), target: { x: 52, z: 56 } });
+    sim.step();
+
+    const targetSlots = units.map((unit) => {
+      expect(unit.order.kind).toBe("move");
+      const target = unit.order.kind === "move" ? unit.order.target : { x: unit.x, z: unit.z };
+      return { id: unit.id, defId: unit.defId, x: target.x, z: target.z };
+    });
+    expectNoFootprintOverlap(targetSlots);
+    for (const unit of units) {
+      expect(unit.order.kind).toBe("move");
+      const reservedBySquadmates = new Set(
+        targetSlots
+          .filter((slot) => slot.id !== unit.id)
+          .flatMap((slot) => footprintCellKeys(slot)),
+      );
+      const plannedCells = unit.order.kind === "move" ? unit.order.path.map(roundedCell) : [];
+      expect(plannedCells.some((cell) => reservedBySquadmates.has(cell))).toBe(false);
+    }
+  });
+
+  it("keeps small squad move paths from stacking onto one corridor", () => {
+    const sim = createSimulation(913);
+    const units = [
+      qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 34, z: 52 }),
+      qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: 36, z: 52 }),
+      qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 38, z: 52 }),
+      qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 40, z: 52 }),
+    ];
+
+    sim.enqueue(1, { kind: "move", entityIds: units.map((unit) => unit.id), target: { x: 54, z: 52 } });
+    sim.step();
+
+    const openingCorridors = units.map((unit) => {
+      expect(unit.order.kind).toBe("move");
+      return new Set(unit.order.kind === "move" ? unit.order.path.slice(0, 5).map(roundedCell) : []);
+    });
+    for (let index = 1; index < openingCorridors.length; index += 1) {
+      const overlap = [...openingCorridors[index]].filter((cell) => openingCorridors[0].has(cell)).length;
+      expect(overlap).toBeLessThan(openingCorridors[index].size);
+    }
+  });
+
+  it("keeps mixed-footprint units from overlapping while crossing", () => {
+    const sim = createSimulation(912);
+    const skiff = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 42, z: 56 });
+    const tank = qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 45, z: 56 });
+    const squad = qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: 42, z: 58 });
+    const units = [skiff, tank, squad];
+
+    sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: 45, z: 56 } });
+    sim.enqueue(1, { kind: "move", entityIds: [tank.id], target: { x: 42, z: 56 } });
+    sim.enqueue(1, { kind: "move", entityIds: [squad.id], target: { x: 45, z: 58 } });
+
+    for (let tick = 0; tick < 80; tick += 1) {
+      sim.step();
+      expectNoFootprintOverlap(units);
+    }
+  });
+
+  it("reroutes around friendly blockers instead of waiting forever", () => {
+    const sim = createSimulation(910);
+    const squad = entityByDef(sim, "anchor_squad");
+
+    sim.enqueue(1, { kind: "move", entityIds: [squad.id], target: { x: 45, z: 45 } });
+    sim.step(500);
+
+    expect(squad.order.kind).toBe("idle");
+    expect({ x: squad.x, z: squad.z }).toEqual({ x: 45, z: 45 });
+    expect(sim.snapshot(1).diagnostics.pathFailures).toBe(0);
   });
 
   it("harvesters can gather and unload resources", () => {

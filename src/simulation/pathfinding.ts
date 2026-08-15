@@ -1,22 +1,37 @@
-import { isPassable } from "./map";
+import { inBounds, isPassable } from "./map";
 import type { GameMap, Vec2 } from "./types";
 
-const directions: Vec2[] = [
-  { x: 0, z: -1 },
-  { x: 1, z: 0 },
-  { x: 0, z: 1 },
-  { x: -1, z: 0 },
+const directions: Array<Vec2 & { cost: number }> = [
+  { x: 0, z: -1, cost: 10 },
+  { x: 1, z: 0, cost: 10 },
+  { x: 0, z: 1, cost: 10 },
+  { x: -1, z: 0, cost: 10 },
+  { x: 1, z: -1, cost: 14 },
+  { x: 1, z: 1, cost: 14 },
+  { x: -1, z: 1, cost: 14 },
+  { x: -1, z: -1, cost: 14 },
 ];
 
 const key = (x: number, z: number) => `${x},${z}`;
-const heuristic = (a: Vec2, b: Vec2) => Math.abs(a.x - b.x) + Math.abs(a.z - b.z);
+const heuristic = (a: Vec2, b: Vec2) => {
+  const dx = Math.abs(a.x - b.x);
+  const dz = Math.abs(a.z - b.z);
+  return 10 * (dx + dz) + (14 - 20) * Math.min(dx, dz);
+};
 
 export function findPath(map: GameMap, start: Vec2, goal: Vec2): Vec2[] {
+  return findPathWithOptions(map, start, goal);
+}
+
+export function findPathWithOptions(map: GameMap, start: Vec2, goal: Vec2, options: { blocked?: Set<string> } = {}): Vec2[] {
   const sx = Math.round(start.x);
   const sz = Math.round(start.z);
-  const gx = Math.round(goal.x);
-  const gz = Math.round(goal.z);
-  if (!isPassable(map, gx, gz) || (sx === gx && sz === gz)) return [];
+  const blocked = options.blocked ?? new Set<string>();
+  const startKey = key(sx, sz);
+  const reachableGoal = nearestPassableCell(map, { x: Math.round(goal.x), z: Math.round(goal.z) }, { x: sx, z: sz }, blocked, startKey);
+  if (!reachableGoal || (sx === reachableGoal.x && sz === reachableGoal.z)) return [];
+  const gx = reachableGoal.x;
+  const gz = reachableGoal.z;
 
   const open: Vec2[] = [{ x: sx, z: sz }];
   const cameFrom = new Map<string, string>();
@@ -41,8 +56,8 @@ export function findPath(map: GameMap, start: Vec2, goal: Vec2): Vec2[] {
       const nx = current.x + direction.x;
       const nz = current.z + direction.z;
       const neighborKey = key(nx, nz);
-      if (!isPassable(map, nx, nz) || closed.has(neighborKey)) continue;
-      const tentative = (gScore.get(currentKey) ?? 0) + 1;
+      if (!canStep(map, current.x, current.z, direction, blocked, startKey) || closed.has(neighborKey)) continue;
+      const tentative = (gScore.get(currentKey) ?? 0) + direction.cost;
       if (tentative >= (gScore.get(neighborKey) ?? Number.POSITIVE_INFINITY)) continue;
       cameFrom.set(neighborKey, currentKey);
       gScore.set(neighborKey, tentative);
@@ -51,6 +66,47 @@ export function findPath(map: GameMap, start: Vec2, goal: Vec2): Vec2[] {
     }
   }
   return [];
+}
+
+export function pathCellKey(point: Vec2) {
+  return key(Math.round(point.x), Math.round(point.z));
+}
+
+function canStep(map: GameMap, x: number, z: number, direction: Vec2, blocked: Set<string>, startKey: string) {
+  const nx = x + direction.x;
+  const nz = z + direction.z;
+  if (!isPathCellOpen(map, nx, nz, blocked, startKey)) return false;
+  if (direction.x !== 0 && direction.z !== 0) {
+    return isPathCellOpen(map, x + direction.x, z, blocked, startKey) && isPathCellOpen(map, x, z + direction.z, blocked, startKey);
+  }
+  return true;
+}
+
+function isPathCellOpen(map: GameMap, x: number, z: number, blocked: Set<string>, startKey: string) {
+  const cell = key(x, z);
+  return isPassable(map, x, z) && (!blocked.has(cell) || cell === startKey);
+}
+
+function nearestPassableCell(map: GameMap, goal: Vec2, start: Vec2, blocked: Set<string>, startKey: string) {
+  if (isPathCellOpen(map, goal.x, goal.z, blocked, startKey)) return goal;
+  let best: Vec2 | undefined;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let radius = 1; radius <= 8; radius += 1) {
+    for (let z = goal.z - radius; z <= goal.z + radius; z += 1) {
+      for (let x = goal.x - radius; x <= goal.x + radius; x += 1) {
+        if (!inBounds(x, z, map.size) || !isPathCellOpen(map, x, z, blocked, startKey)) continue;
+        const ring = Math.max(Math.abs(x - goal.x), Math.abs(z - goal.z));
+        if (ring !== radius) continue;
+        const score = Math.hypot(x - goal.x, z - goal.z) * 100 + Math.hypot(x - start.x, z - start.z);
+        if (score < bestScore) {
+          best = { x, z };
+          bestScore = score;
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return undefined;
 }
 
 function reconstruct(cameFrom: Map<string, string>, endKey: string): Vec2[] {

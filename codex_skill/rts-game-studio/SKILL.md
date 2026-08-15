@@ -44,7 +44,7 @@ description: 组织面向经典基地建设型 RTS 的多 Agent Studio，完成�
 
 把 TaskDoing 视为可选项目管理后端：项目尚未接入时，不擅自猜测持久化项目键；用户明确接入或 `td project list` 已存在与项目根目录完全匹配的项目后，切换为强制看板模式。
 
-- 使用固定 CLI：`/Volumes/ORICO/Projects/TaskDoing/bin/td`。委派提示和可复制命令中也始终写完整路径，不缩写为依赖 `PATH` 的 `td`；只依据其稳定 JSON 判断成功或失败。
+- 使用固定 CLI：`/Volumes/WD/projects/TaskDoing/bin/td`。委派提示和可复制命令中也始终写完整路径，不缩写为依赖 `PATH` 的 `td`；只依据其稳定 JSON 判断成功或失败。
 - 让根主 Agent 同时承担 `studio-director` 与 `delivery-producer`，作为唯一 TaskDoing Coordinator；其他 Agent 无论专业角色是什么，执行产物修改时都按 Worker 权限工作。
 - 首次接入项目时，按 [references/taskdoing.md](references/taskdoing.md) 完成初始化、项目注册核对和项目根 `AGENTS.md` 接入。复用 [assets/taskdoing-agents-section.md](assets/taskdoing-agents-section.md)，只补缺失章节，不覆盖项目已有约束，也不写入全局 `AGENTS.md`。
 - 对任何代码、数据、内容或测试产物写入，先创建包含精确 `write_scopes`、验收项和验证命令的任务，再置为 `ready` 并把任务号写入委派提示。

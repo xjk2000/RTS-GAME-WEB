@@ -2,7 +2,7 @@
 
 TaskDoing 命令：
 
-`/Volumes/ORICO/Projects/TaskDoing/bin/td`
+`/Volumes/WD/projects/TaskDoing/bin/td`
 
 ### 事实源与权限
 
@@ -25,10 +25,10 @@ TaskDoing 命令：
 开始写入前必须连续执行：
 
 ```bash
-/Volumes/ORICO/Projects/TaskDoing/bin/td task show <任务号>
-/Volumes/ORICO/Projects/TaskDoing/bin/td conflict check <任务号>
-/Volumes/ORICO/Projects/TaskDoing/bin/td task claim <任务号> --agent <agent名称> --request-id <唯一领取ID>
-/Volumes/ORICO/Projects/TaskDoing/bin/td task show <任务号>
+/Volumes/WD/projects/TaskDoing/bin/td task show <任务号>
+/Volumes/WD/projects/TaskDoing/bin/td conflict check <任务号>
+/Volumes/WD/projects/TaskDoing/bin/td task claim <任务号> --agent <agent名称> --request-id <唯一领取ID>
+/Volumes/WD/projects/TaskDoing/bin/td task show <任务号>
 ```
 
 - `conflict check` 只是预检；最终以 claim 的原子结果为准。只有 claim 的退出状态成功且 JSON `ok` 为 true 后才能修改文件。
@@ -37,7 +37,7 @@ TaskDoing 命令：
 - 需要扩范围、契约不清、依赖缺失、范围冲突或 TaskDoing 不可用时，立即停止写入并执行：
 
   ```bash
-  /Volumes/ORICO/Projects/TaskDoing/bin/td task block <任务号> \
+  /Volumes/WD/projects/TaskDoing/bin/td task block <任务号> \
     --actor <agent名称> \
     --reason "<阻塞类别、证据、工作区状态、所需决定和最小恢复方案>" \
     --request-id <唯一阻塞ID>
@@ -48,14 +48,14 @@ TaskDoing 命令：
 - 所有要求满足后执行：
 
   ```bash
-  /Volumes/ORICO/Projects/TaskDoing/bin/td task verification record <任务号> \
+  /Volumes/WD/projects/TaskDoing/bin/td task verification record <任务号> \
     --agent <agent名称> \
     --position 1 \
     --status passed \
     --summary "<实际命令、结果、未验证项和残余风险>" \
     --request-id <唯一验证ID>
 
-  /Volumes/ORICO/Projects/TaskDoing/bin/td task submit <任务号> \
+  /Volumes/WD/projects/TaskDoing/bin/td task submit <任务号> \
     --agent <agent名称> \
     --summary "<改动文件、验证结果、未验证项和残余风险>" \
     --request-id <唯一提交ID>

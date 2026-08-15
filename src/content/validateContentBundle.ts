@@ -117,6 +117,9 @@ export function validateContentBundle() {
     if (registered?.blenderObjectPrefix !== spec.blenderObjectPrefix) {
       errors.push(`Unit visual asset ${spec.assetId} has mismatched Blender object prefix`);
     }
+    if (spec.motionReadCues.length < 3) {
+      errors.push(`Unit visual asset ${spec.assetId} needs at least three motion readability cues`);
+    }
     if (spec.meshBudget.max > 16) {
       errors.push(`Unit visual asset ${spec.assetId} exceeds prototype mesh budget`);
     }

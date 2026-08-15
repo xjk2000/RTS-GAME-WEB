@@ -63,6 +63,45 @@ describe("unit tactical readability", () => {
     });
   });
 
+  it("marks movement orders that are paced by a mixed formation", () => {
+    const skiff = makeUnit(1, "line_skiff", {
+      order: { kind: "move", target: { x: 35, z: 20 }, path: [], cursor: 0, paceTicksPerCell: definitions.mantle_tank.speedTicksPerCell },
+    });
+    const snapshot = makeSnapshot([skiff]);
+
+    const profile = deriveUnitReadability(snapshot, skiff);
+
+    expect(profile).toMatchObject({
+      task: "移动 35,20",
+      speed: "高速",
+      formationPace: "跟随最慢单位",
+    });
+    expect(profile?.tags).toContain("编队配速");
+  });
+
+  it("shows readable navigation state for blocked and detouring units", () => {
+    const blocker = makeUnit(8, "mantle_tank");
+    const skiff = makeUnit(1, "line_skiff", {
+      order: { kind: "move", target: { x: 35, z: 20 }, path: [], cursor: 0 },
+      navigation: { blockedTicks: 5, detourCooldownTicks: 0, blockedBy: blocker.id },
+    });
+    const detouring = makeUnit(2, "anchor_squad", {
+      movement: { mode: "detour", from: { x: 20, z: 21 }, to: { x: 21, z: 21 }, progressMilli: 250, durationTicks: 6 },
+      order: { kind: "move", target: { x: 24, z: 21 }, path: [], cursor: 0 },
+    });
+    const reserving = makeUnit(3, "line_skiff", {
+      order: { kind: "move", target: { x: 30, z: 20 }, path: [], cursor: 0 },
+      navigation: { blockedTicks: 2, detourCooldownTicks: 0, blockedBy: blocker.id, blockedReason: "reservation" },
+    });
+    const snapshot = makeSnapshot([skiff, detouring, reserving, blocker]);
+
+    expect(deriveUnitReadability(snapshot, skiff)).toMatchObject({ navigation: "等待友军让路" });
+    expect(deriveUnitReadability(snapshot, skiff)?.tags).toContain("等待友军让路");
+    expect(deriveUnitReadability(snapshot, detouring)).toMatchObject({ navigation: "临时绕行" });
+    expect(deriveUnitReadability(snapshot, reserving)).toMatchObject({ navigation: "等待通行权" });
+    expect(deriveUnitReadability(snapshot, reserving)?.tags).toContain("等待通行权");
+  });
+
   it("filters buildings and resource nodes out of selected unit profiles", () => {
     const squad = makeUnit(1, "anchor_squad", { hp: Math.floor(definitions.anchor_squad.hp * 0.2) });
     const hub: Entity = {
@@ -127,6 +166,11 @@ function makeSnapshot(entities: Entity[]): PlayerViewSnapshot {
       pathCacheSize: 0,
       pathFailures: 0,
       maxPathLength: 0,
+      trafficMaxBlockedTicks: 0,
+      trafficDetourSegments: 0,
+      trafficYieldRequests: 0,
+      trafficBlockedUnits: 0,
+      trafficMaxBlockedUnits: 0,
       commandsAccepted: 0,
       commandsExecuted: 0,
       longestStepMs: 0,

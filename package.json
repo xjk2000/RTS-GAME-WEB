@@ -7,6 +7,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
     "test": "vitest run",
+    "test:smoke": "playwright test",
     "typecheck": "tsc -b",
     "validate:content": "vitest run tests/content.test.ts",
     "asset:brief": "tsx src/tools/printBuildingAssetBrief.ts",
@@ -21,6 +22,7 @@
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@types/node": "^26.2.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

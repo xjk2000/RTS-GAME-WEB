@@ -3,7 +3,7 @@ import { TICKS_PER_SECOND, type DefinitionId, type Entity } from "../simulation/
 
 export type BuildingCatalogId = Extract<
   DefinitionId,
-  "core_hub" | "rectifier" | "power_array" | "barracks_pod" | "assembly_dock" | "relay_pylon" | "cutoff_tower"
+  "core_hub" | "rectifier" | "power_array" | "barracks_pod" | "assembly_dock" | "watch_spire" | "tech_foundry" | "relay_pylon" | "cutoff_tower"
 >;
 
 export type BuildingCatalogEntry = {
@@ -46,6 +46,8 @@ export const buildingCatalogOrder = [
   "power_array",
   "barracks_pod",
   "assembly_dock",
+  "watch_spire",
+  "tech_foundry",
   "relay_pylon",
   "cutoff_tower",
 ] as const satisfies readonly BuildingCatalogId[];
@@ -150,6 +152,46 @@ export const buildingCatalog: Record<BuildingCatalogId, BuildingCatalogEntry> = 
     counterplay: "前置和耗电使它成为中期节奏承诺。",
     uiCues: ["机具产线", "科技前置", "出口方向"],
     acceptance: ["无前置安全失败", "车辆/采析机出厂", "重构许可解锁垒破车"],
+  },
+  watch_spire: {
+    id: "watch_spire",
+    role: "雷达 / 指挥",
+    loop: "侦察预警",
+    icon: "radar",
+    stage: "M2-M3",
+    milestone: "M2–M3：视野与预警",
+    decision: "用资源和电力换更远视野、敌袭预警和高级科技门槛。",
+    timing: "装配坞前后建造，准备读懂敌方出兵方向并攀科技。",
+    silhouette: "扇形接收面、三脚基座、脉冲灯。",
+    clarity: {
+      battlefieldRole: "指挥预警节点：扩大视野并作为高级科技前置。",
+      placementRule: "放在基地后排或高价值矿线旁，避免堵住车辆出口。",
+      instantRead: "扇形接收面和脉冲灯要明显区别于中继柱与防御塔。",
+      riskTell: "被摧毁会让高级科技链失去前置，视野和预警能力下降。",
+    },
+    counterplay: "骚扰它可以压低玩家对来袭波次的提前量。",
+    uiCues: ["雷达视野", "敌袭预警", "科技前置"],
+    acceptance: ["视野更远", "作为构型所前置", "侧栏显示指挥类别"],
+  },
+  tech_foundry: {
+    id: "tech_foundry",
+    role: "高级科技",
+    loop: "重装解锁",
+    icon: "tech",
+    stage: "M3-Demo",
+    milestone: "M3：高级单位与拆建筑窗口",
+    decision: "投入中期资源和电力，解锁重装拆防路线。",
+    timing: "经济稳定、装配坞在线、准备打第一波决定性进攻前建造。",
+    silhouette: "四角反应炉、中央构型台、悬臂环。",
+    clarity: {
+      battlefieldRole: "高级科技锚点：让车厂从轻中型转向重型攻城。",
+      placementRule: "放在基地内圈，被电力和部队保护；不要前置暴露。",
+      instantRead: "中央构型台和悬臂环必须读作科技设施，不像电厂或车厂。",
+      riskTell: "高耗电且昂贵；低电或被摧毁会拖慢重装节奏。",
+    },
+    counterplay: "抢在重装成型前压制它，能延缓反建筑单位登场。",
+    uiCues: ["高级科技", "解锁重装", "高耗电"],
+    acceptance: ["构型所前置有效", "垒破车锁定原因清楚", "低电提示明显"],
   },
   relay_pylon: {
     id: "relay_pylon",

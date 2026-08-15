@@ -43,6 +43,18 @@ select {
   height: 100%;
 }
 
+.battlefield-loading {
+  display: grid;
+  place-items: center;
+  background:
+    linear-gradient(rgba(159, 255, 238, 0.045) 1px, transparent 1px) 0 0 / 48px 48px,
+    linear-gradient(90deg, rgba(159, 255, 238, 0.045) 1px, transparent 1px) 0 0 / 48px 48px,
+    #111719;
+  color: #9fffee;
+  font-size: 13px;
+  font-weight: 800;
+}
+
 .top-hud,
 .selection-panel,
 .command-drawer,
@@ -167,7 +179,7 @@ select {
 
 .diagnostics-panel {
   top: 86px;
-  right: 14px;
+  left: 376px;
   width: 292px;
   padding: 12px;
 }
@@ -188,6 +200,82 @@ select {
   padding: 12px;
   z-index: 4;
   scrollbar-color: rgba(159, 255, 238, 0.3) rgba(10, 17, 18, 0.3);
+}
+
+.match-result-panel {
+  position: absolute;
+  z-index: 6;
+  top: 50%;
+  left: 50%;
+  width: min(390px, calc(100vw - 28px));
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(246, 212, 123, 0.5);
+  background: rgba(10, 17, 18, 0.84);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(14px);
+}
+
+.match-result-panel.player1 {
+  border-color: rgba(159, 255, 238, 0.48);
+}
+
+.match-result-panel.player2 {
+  border-color: rgba(255, 117, 94, 0.58);
+}
+
+.result-title {
+  justify-content: space-between;
+}
+
+.result-title span,
+.match-result-panel strong {
+  color: #f6d47b;
+}
+
+.match-result-panel.player1 .result-title span,
+.match-result-panel.player1 strong {
+  color: #9fffee;
+}
+
+.match-result-panel.player2 .result-title span,
+.match-result-panel.player2 strong {
+  color: #ffb4a8;
+}
+
+.match-result-panel p {
+  color: #d9ede2;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.result-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.result-stats span {
+  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #c7d7d0;
+  font-size: 12px;
+}
+
+.result-restart {
+  min-height: 38px;
+  border: 1px solid rgba(159, 255, 238, 0.28);
+  background: rgba(85, 212, 187, 0.12);
+  color: #9fffee;
+  cursor: pointer;
+  font-weight: 800;
+}
+
+.result-restart:hover {
+  border-color: rgba(246, 212, 123, 0.58);
+  color: #f6d47b;
 }
 
 .manual-title {
@@ -694,13 +782,73 @@ select {
   color: #ffb4a8;
 }
 
+.minimap-alert-label.enemyWave {
+  border-color: rgba(255, 209, 102, 0.52);
+  color: #ffd166;
+}
+
 .minimap-alert-label.victory {
   border-color: rgba(126, 231, 135, 0.46);
   color: #9fffee;
 }
 
+.minimap-command-lines {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.minimap-command-line {
+  stroke: #f6d47b;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  opacity: 0.78;
+  vector-effect: non-scaling-stroke;
+}
+
+.minimap-command-line.attack,
+.minimap-command-line.attackMove {
+  stroke: #ffa18e;
+}
+
+.minimap-command-line.gather,
+.minimap-command-line.detour {
+  stroke: #9fffee;
+}
+
+.minimap-command-line.detour {
+  stroke-dasharray: 3 2;
+}
+
+.minimap-command-target {
+  position: absolute;
+  z-index: 2;
+  width: 7px;
+  height: 7px;
+  border: 1px solid #f6d47b;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: rgba(246, 212, 123, 0.22);
+  pointer-events: none;
+}
+
+.minimap-command-target.attack,
+.minimap-command-target.attackMove {
+  border-color: #ffa18e;
+  background: rgba(255, 161, 142, 0.22);
+}
+
+.minimap-command-target.gather,
+.minimap-command-target.detour {
+  border-color: #9fffee;
+  background: rgba(159, 255, 238, 0.2);
+}
+
 .dot {
   position: absolute;
+  z-index: 2;
   width: 5px;
   height: 5px;
   transform: translate(-50%, -50%);
@@ -738,6 +886,11 @@ select {
   box-shadow: 0 0 16px rgba(255, 117, 94, 0.95);
 }
 
+.minimap-alert-ping.enemyWave {
+  border-color: #ffd166;
+  box-shadow: 0 0 16px rgba(255, 209, 102, 0.9);
+}
+
 .minimap-alert-ping.victory {
   border-color: #9fffee;
   box-shadow: 0 0 14px rgba(159, 255, 238, 0.86);
@@ -770,6 +923,13 @@ select {
   border-color: rgba(255, 117, 94, 0.62);
   color: #ffb4a8;
   box-shadow: 0 0 28px rgba(255, 117, 94, 0.2);
+}
+
+.edge-alert.enemyWave,
+.global-alert.enemyWave {
+  border-color: rgba(255, 209, 102, 0.56);
+  color: #ffd166;
+  box-shadow: 0 0 28px rgba(255, 209, 102, 0.2);
 }
 
 .edge-alert.victory {
@@ -1115,8 +1275,9 @@ select {
 .command-drawer {
   right: 14px;
   bottom: 14px;
-  width: 620px;
-  max-height: calc(100vh - 330px);
+  top: 86px;
+  width: 348px;
+  max-height: none;
   overflow-y: auto;
   padding: 13px;
   display: grid;
@@ -1126,7 +1287,7 @@ select {
 
 .drawer-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 8px;
 }
 
@@ -1138,12 +1299,27 @@ select {
 }
 
 .blueprint-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: 1fr;
+}
+
+.side-category {
+  display: grid;
+  gap: 6px;
+}
+
+.side-category-label {
+  padding: 5px 7px;
+  border: 1px solid rgba(201, 235, 220, 0.11);
+  background: rgba(5, 14, 15, 0.36);
+  color: #f6d47b;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
 }
 
 .blueprint-card {
   position: relative;
-  min-height: 104px;
+  min-height: 74px;
   display: grid;
   grid-template-columns: 36px 1fr auto;
   align-items: center;
@@ -1328,6 +1504,36 @@ select {
   transform-origin: right center;
 }
 
+.blueprint-glyph.radar::before {
+  width: 25px;
+  height: 14px;
+  border: 2px solid #9fffee;
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  transform: rotate(-14deg);
+}
+
+.blueprint-glyph.radar::after {
+  width: 3px;
+  height: 20px;
+  background: rgba(246, 212, 123, 0.72);
+  transform: rotate(10deg);
+}
+
+.blueprint-glyph.tech::before {
+  width: 22px;
+  height: 22px;
+  border: 2px solid #9fffee;
+  transform: rotate(45deg);
+}
+
+.blueprint-glyph.tech::after {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(246, 212, 123, 0.76);
+  border-radius: 50%;
+}
+
 .blueprint-glyph.relay::before {
   width: 4px;
   height: 24px;
@@ -1421,18 +1627,24 @@ select {
   color: #9fffee;
 }
 
+.blueprint-card.pending .blueprint-side em:last-child,
+.blueprint-card.queued .blueprint-side em:last-child {
+  background: rgba(246, 212, 123, 0.14);
+  color: #f6d47b;
+}
+
 .blueprint-card.shortage .blueprint-side em:last-child {
   background: rgba(255, 152, 120, 0.13);
   color: #ffb4a8;
 }
 
 .production-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
 }
 
 .production-card {
   position: relative;
-  min-height: 86px;
+  min-height: 72px;
   display: grid;
   grid-template-columns: 38px 1fr auto;
   align-items: center;
@@ -1539,8 +1751,30 @@ select {
 .production-glyph.personnel::after {
   width: 24px;
   height: 3px;
-  background: rgba(246, 212, 123, 0.72);
-  transform: rotate(-18deg);
+  background: rgba(246, 212, 123, 0.68);
+}
+
+.production-glyph.tank::before {
+  width: 25px;
+  height: 15px;
+  border: 2px solid #9fffee;
+  border-radius: 4px;
+}
+
+.production-glyph.tank::after {
+  top: 10px;
+  width: 15px;
+  height: 8px;
+  border: 2px solid rgba(246, 212, 123, 0.72);
+  border-radius: 8px;
+}
+
+.production-glyph.tank span {
+  top: 6px;
+  width: 4px;
+  height: 18px;
+  background: rgba(246, 212, 123, 0.76);
+  transform: rotate(90deg) translateX(-10px);
 }
 
 .production-glyph.skiff::before {
@@ -1741,24 +1975,98 @@ select {
 
 @media (max-width: 860px) {
   .top-hud {
-    flex-wrap: wrap;
+    min-height: 56px;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 9px 10px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .top-hud::-webkit-scrollbar {
+    display: none;
   }
 
   .brand-lockup {
-    min-width: 100%;
+    flex: 0 0 154px;
+    min-width: 154px;
+  }
+
+  .mark {
+    width: 34px;
+    height: 34px;
+  }
+
+  .brand-lockup p {
+    display: none;
+  }
+
+  .status-pill,
+  .hud-actions {
+    flex: 0 0 auto;
+  }
+
+  .status-pill {
+    min-height: 38px;
+    padding: 0 9px;
+  }
+
+  .icon-button,
+  select {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+  }
+
+  select {
+    width: auto;
+  }
+
+  .match-guide-panel {
+    top: 84px;
+    left: 14px;
+    right: 14px;
+    width: auto;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .app-shell.manual-open .match-guide-panel {
+    display: none;
+  }
+
+  .app-shell.manual-open .selection-panel {
+    display: none;
+  }
+
+  .building-manual-panel {
+    top: 84px;
+    left: 14px;
+    right: 14px;
+    bottom: 204px;
+    width: auto;
+    max-height: none;
   }
 
   .selection-panel {
     left: 14px;
     width: calc(100vw - 28px);
-    bottom: 198px;
+    bottom: 204px;
+    min-height: 0;
+    max-height: 180px;
+    overflow-y: auto;
+    padding: 12px;
   }
 
   .command-drawer {
+    top: auto;
     left: 14px;
     width: calc(100vw - 28px);
-    max-height: none;
-    overflow: visible;
+    max-height: 176px;
+    overflow-y: auto;
+    padding: 12px;
   }
 
   .blueprint-grid {
@@ -1782,5 +2090,38 @@ select {
     right: 14px;
     left: 14px;
     width: auto;
+  }
+
+  .blueprint-card,
+  .production-card {
+    min-height: 76px;
+  }
+
+  .blueprint-decision {
+    -webkit-line-clamp: 1;
+  }
+
+  .guide-steps {
+    max-height: 62px;
+    overflow: hidden;
+  }
+
+  .mini-command {
+    width: 44px;
+    height: 40px;
+  }
+
+  .guide-focus-action,
+  .manual-close,
+  .edge-alert button {
+    min-width: 44px;
+    min-height: 40px;
+  }
+
+  .edge-alert {
+    left: 14px !important;
+    right: 14px;
+    max-width: none;
+    transform: translateY(-50%);
   }
 }

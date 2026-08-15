@@ -1,7 +1,7 @@
 import { definitions, validateContent, weapons } from "./content";
 import { hashWorld } from "./hash";
-import { cellIndex, isBuildable, isPassable, makeDusklineMap, validateMap } from "./map";
-import { findPath } from "./pathfinding";
+import { cellIndex, inBounds, isBuildable, isPassable, makeDusklineMap, validateMap } from "./map";
+import { findPathWithOptions, pathCellKey } from "./pathfinding";
 import {
   MAP_SIZE,
   TICKS_PER_SECOND,
@@ -25,8 +25,16 @@ import {
 const RESOURCE_CAPACITY = 300;
 const HARVEST_TICKS = 14 * TICKS_PER_SECOND;
 const UNLOAD_TICKS = 4 * TICKS_PER_SECOND;
+const MOVING_BLOCKER_YIELD_TICKS = 8;
 const diagnosticsByWorld = new WeakMap<WorldState, DiagnosticsSnapshot>();
 const pathCacheByWorld = new WeakMap<WorldState, Map<string, Vec2[]>>();
+const footprintBlockCacheByWorld = new WeakMap<WorldState, Map<string, Set<string>>>();
+const terrainFootprintBlockCacheByWorld = new WeakMap<WorldState, Map<number, Set<string>>>();
+const FORMATION_PATH_RESERVATION_LIMIT = 12;
+const FORMATION_CORRIDOR_RESERVATION_STEPS = 5;
+const FORMATION_PACE_UNIT_LIMIT = 8;
+
+type TrafficReservations = Map<string, EntityId>;
 
 export type SimulationHost = {
   world: WorldState;
@@ -64,6 +72,8 @@ export function createSimulation(seed = 20260810): SimulationHost {
   const diagnostics = createDiagnostics();
   diagnosticsByWorld.set(world, diagnostics);
   pathCacheByWorld.set(world, new Map());
+  footprintBlockCacheByWorld.set(world, new Map());
+  terrainFootprintBlockCacheByWorld.set(world, new Map());
 
   seedPlayerBase(world, 1, map.starts[1]);
   seedPlayerBase(world, 2, map.starts[2]);
@@ -189,6 +199,8 @@ function createPlayer(id: PlayerId): PlayerState {
     powerEfficiency: 1000,
     sequence: 1,
     upgrades: {},
+    buildingQueue: [],
+    pendingPlacements: {},
   };
 }
 
@@ -196,6 +208,7 @@ function seedPlayerBase(world: WorldState, playerId: PlayerId, start: Vec2) {
   addEntity(world, "core_hub", "building", playerId, start.x, start.z, true);
   addEntity(world, "rectifier", "building", playerId, start.x + (playerId === 1 ? 6 : -6), start.z, true);
   addEntity(world, "silt_harvester", "unit", playerId, start.x + (playerId === 1 ? 4 : -4), start.z + 4, true);
+  addEntity(world, "vector_team", "unit", playerId, start.x + (playerId === 1 ? 1 : -1), start.z + (playerId === 1 ? 7 : -7), true);
   addEntity(world, "anchor_squad", "unit", playerId, start.x + (playerId === 1 ? 2 : -2), start.z + (playerId === 1 ? 7 : -7), true);
   addEntity(world, "line_skiff", "unit", playerId, start.x + (playerId === 1 ? 5 : -5), start.z + (playerId === 1 ? 7 : -7), true);
 }
@@ -227,6 +240,9 @@ function addEntity(
     completed,
     cooldown: 0,
     moveTimer: 0,
+    navigation: { blockedTicks: 0, detourCooldownTicks: 0 },
+    bodyHeading: initialHeadingForPlayer(playerId),
+    turretHeading: initialHeadingForPlayer(playerId),
     cargo: def?.canHarvest ? 0 : undefined,
     order: { kind: "idle" },
     queue: [],
@@ -237,6 +253,11 @@ function addEntity(
   return entity;
 }
 
+function initialHeadingForPlayer(playerId: PlayerId | 0) {
+  if (playerId === 2) return Math.PI * 0.75;
+  return -Math.PI * 0.25;
+}
+
 function executeCommand(world: WorldState, envelope: CommandEnvelope) {
   const { command, playerId } = envelope;
   if (command.kind === "surrender") {
@@ -244,9 +265,19 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
     pushEvent(world, "surrender", "OK", undefined, undefined, undefined, "投降");
     return;
   }
+  if (command.kind === "enqueueBuilding") {
+    const result = enqueueBuilding(world, playerId, command.buildingId);
+    pushEvent(world, "enqueueBuilding", result, undefined, undefined, undefined, definitions[command.buildingId].label);
+    return;
+  }
   if (command.kind === "placeBuilding") {
     const result = placeBuilding(world, playerId, command.buildingId, command.at);
     pushEvent(world, "placeBuilding", result, undefined, undefined, undefined, definitions[command.buildingId].label);
+    return;
+  }
+  if (command.kind === "cancelBuilding") {
+    const result = cancelBuilding(world, playerId, command.buildingId, command.queueIndex ?? 0);
+    pushEvent(world, "cancelBuilding", result, undefined, undefined, undefined, command.buildingId ? definitions[command.buildingId].label : "取消建造");
     return;
   }
   if (command.kind === "cancelConstruction") {
@@ -282,25 +313,58 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
 
   const owned = getOwnedEntities(world, playerId, command.entityIds);
   if (owned.length === 0) {
-    pushEvent(world, command.kind, "NO_SELECTION");
+    pushEvent(world, command.kind, "NO_SELECTION", undefined, unitCommandTargetId(command), undefined, "没有可用单位");
     return;
   }
+  const formationTargets =
+    command.kind === "move" || command.kind === "attackMove" ? assignFormationTargets(world, owned, command.target) : new Map<EntityId, Vec2>();
+  const formationUnits = new Map(owned.map((entity) => [entity.id, entity]));
+  const commandStaticBlocked = command.kind === "move" || command.kind === "attackMove" ? staticBlockedCells(world) : undefined;
+  const formationPaceTicks = command.kind === "move" || command.kind === "attackMove" ? formationPaceTicksPerCell(owned) : undefined;
+  const formationCorridorReservations = new Map<EntityId, Set<string>>();
+  let applied = false;
   for (const entity of owned) {
     if (command.kind === "stop") {
+      stopMovement(entity);
       entity.order = { kind: "idle" };
+      applied = true;
     } else if (command.kind === "move") {
-      entity.order = makeMoveOrder(world, entity, command.target, "move");
+      const target = formationTargets.get(entity.id) ?? command.target;
+      if (!isPassable(world.map, Math.round(target.x), Math.round(target.z))) continue;
+      const order = makeFormationMoveOrder(world, entity, target, "move", formationTargets, formationUnits, commandStaticBlocked, formationCorridorReservations, formationPaceTicks);
+      if (moveOrderHasReachableTarget(entity, order)) {
+        reserveFormationPath(entity, order.path, formationCorridorReservations);
+        stopMovement(entity);
+        entity.order = order;
+        applied = true;
+      }
     } else if (command.kind === "attackMove") {
-      entity.order = makeMoveOrder(world, entity, command.target, "attackMove");
+      const target = formationTargets.get(entity.id) ?? command.target;
+      if (!unitHasWeapon(entity)) continue;
+      if (!isPassable(world.map, Math.round(target.x), Math.round(target.z))) continue;
+      const order = makeFormationMoveOrder(world, entity, target, "attackMove", formationTargets, formationUnits, commandStaticBlocked, formationCorridorReservations, formationPaceTicks);
+      if (moveOrderHasReachableTarget(entity, order)) {
+        reserveFormationPath(entity, order.path, formationCorridorReservations);
+        stopMovement(entity);
+        entity.order = order;
+        applied = true;
+      }
     } else if (command.kind === "attackEntity") {
-      entity.order = { kind: "attack", targetId: command.targetId };
+      if (canAttackCommandTarget(world, entity, command.targetId)) {
+        stopMovement(entity);
+        entity.order = { kind: "attack", targetId: command.targetId };
+        applied = true;
+      }
     } else if (command.kind === "gather") {
       if (entity.defId === "silt_harvester" && world.entities.get(command.targetId)?.kind === "resource") {
+        stopMovement(entity);
         entity.order = { kind: "gather", targetId: command.targetId, phase: "to_node", timer: 0 };
+        applied = true;
       }
     }
   }
-  pushEvent(world, command.kind, "OK");
+  const result = applied ? "OK" : "INVALID_TARGET";
+  pushEvent(world, command.kind, result, undefined, unitCommandTargetId(command), undefined, unitCommandFeedback(command.kind, result));
 }
 
 function getOwnedEntities(world: WorldState, playerId: PlayerId, ids: EntityId[]) {
@@ -310,25 +374,130 @@ function getOwnedEntities(world: WorldState, playerId: PlayerId, ids: EntityId[]
     .filter((entity): entity is Entity => !!entity && entity.playerId === playerId && entity.completed && entity.kind === "unit");
 }
 
-function makeMoveOrder(world: WorldState, entity: Entity, target: Vec2, kind: "move" | "attackMove"): EntityOrder {
-  const diagnostics = diagnosticsFor(world);
-  diagnostics.pathRequests += 1;
-  const path = cachedPath(world, { x: entity.x, z: entity.z }, target);
-  diagnostics.maxPathLength = Math.max(diagnostics.maxPathLength, path.length);
-  if (path.length === 0 && (entity.x !== Math.round(target.x) || entity.z !== Math.round(target.z))) {
-    diagnostics.pathFailures += 1;
-  }
-  return { kind, target, path, cursor: 0 };
+function moveOrderHasReachableTarget(entity: Entity, order: Extract<EntityOrder, { kind: "move" | "attackMove" }>) {
+  return order.path.length > 0 || (Math.round(entity.x) === Math.round(order.target.x) && Math.round(entity.z) === Math.round(order.target.z));
 }
 
-function cachedPath(world: WorldState, start: Vec2, target: Vec2) {
+function formationPaceTicksPerCell(units: Entity[]) {
+  if (units.length <= 1 || units.length > FORMATION_PACE_UNIT_LIMIT) return undefined;
+  return Math.max(...units.map((entity) => definitions[entity.defId as DefinitionId]?.speedTicksPerCell ?? 8));
+}
+
+function canAttackCommandTarget(world: WorldState, entity: Entity, targetId: EntityId) {
+  const target = world.entities.get(targetId);
+  return Boolean(unitHasWeapon(entity) && target && target.completed && target.kind !== "resource" && target.playerId !== 0 && target.playerId !== entity.playerId);
+}
+
+function unitHasWeapon(entity: Entity) {
+  const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
+  return Boolean(def?.weaponId);
+}
+
+function unitCommandTargetId(command: Command) {
+  return command.kind === "attackEntity" || command.kind === "gather" ? command.targetId : undefined;
+}
+
+function unitCommandFeedback(kind: Command["kind"], result: ResultCode) {
+  if (result !== "OK") {
+    if (kind === "move" || kind === "attackMove") return "无法到达目标";
+    if (kind === "attackEntity") return "无法攻击目标";
+    if (kind === "gather") return "无法采集目标";
+    if (kind === "stop") return "没有可停止单位";
+    return "命令无效";
+  }
+  if (kind === "move") return "移动指令";
+  if (kind === "attackMove") return "攻击移动";
+  if (kind === "attackEntity") return "攻击目标";
+  if (kind === "gather") return "采集指令";
+  if (kind === "stop") return "停止";
+  return "命令已接收";
+}
+
+function makeMoveOrder(
+  world: WorldState,
+  entity: Entity,
+  target: Vec2,
+  kind: "move" | "attackMove",
+  extraBlocked = new Set<string>(),
+  baseBlocked?: Set<string>,
+  paceTicksPerCell?: number,
+): Extract<EntityOrder, { kind: "move" | "attackMove" }> {
+  const diagnostics = diagnosticsFor(world);
+  diagnostics.pathRequests += 1;
+  const path = cachedPath(world, { x: entity.x, z: entity.z }, target, entityFootprint(entity), extraBlocked, baseBlocked);
+  diagnostics.maxPathLength = Math.max(diagnostics.maxPathLength, path.length);
+  if (extraBlocked.size === 0 && path.length === 0 && (entity.x !== Math.round(target.x) || entity.z !== Math.round(target.z))) {
+    diagnostics.pathFailures += 1;
+  }
+  return paceTicksPerCell ? { kind, target, path, cursor: 0, paceTicksPerCell } : { kind, target, path, cursor: 0 };
+}
+
+function makeFormationMoveOrder(
+  world: WorldState,
+  entity: Entity,
+  target: Vec2,
+  kind: "move" | "attackMove",
+  formationTargets: Map<EntityId, Vec2>,
+  formationUnits: Map<EntityId, Entity>,
+  staticBlocked?: Set<string>,
+  corridorReservations?: Map<EntityId, Set<string>>,
+  paceTicksPerCell?: number,
+) {
+  const reservedTargets = formationPathReservedCells(entity, formationTargets, formationUnits, corridorReservations);
+  if (reservedTargets.size === 0) return makeMoveOrder(world, entity, target, kind, undefined, staticBlocked, paceTicksPerCell);
+  const reservedOrder = makeMoveOrder(world, entity, target, kind, reservedTargets, staticBlocked, paceTicksPerCell);
+  if (moveOrderHasReachableTarget(entity, reservedOrder)) return reservedOrder;
+  return makeMoveOrder(world, entity, target, kind, undefined, staticBlocked, paceTicksPerCell);
+}
+
+function formationPathReservedCells(
+  entity: Entity,
+  formationTargets: Map<EntityId, Vec2>,
+  formationUnits: Map<EntityId, Entity>,
+  corridorReservations?: Map<EntityId, Set<string>>,
+) {
+  const reserved = new Set<string>();
+  if (formationTargets.size > FORMATION_PATH_RESERVATION_LIMIT) return reserved;
+  for (const [id, target] of formationTargets) {
+    if (id === entity.id) continue;
+    const unit = formationUnits.get(id);
+    if (!unit) continue;
+    for (const cell of footprintCellKeys(target, entityFootprint(unit))) reserved.add(cell);
+    const corridor = corridorReservations?.get(id);
+    if (corridor) {
+      for (const cell of corridor) reserved.add(cell);
+    }
+  }
+  for (const cell of occupiedCellKeys(entity)) reserved.delete(cell);
+  return reserved;
+}
+
+function reserveFormationPath(entity: Entity, path: Vec2[], corridorReservations: Map<EntityId, Set<string>>) {
+  if (!path.length) return;
+  const footprint = entityFootprint(entity);
+  const reserved = new Set<string>();
+  for (const point of path.slice(0, FORMATION_CORRIDOR_RESERVATION_STEPS)) {
+    for (const cell of footprintCellKeys(point, footprint)) reserved.add(cell);
+  }
+  if (reserved.size > 0) corridorReservations.set(entity.id, reserved);
+}
+
+function cachedPath(world: WorldState, start: Vec2, target: Vec2, footprint: number, extraBlocked = new Set<string>(), baseBlocked?: Set<string>) {
   const sx = Math.round(start.x);
   const sz = Math.round(start.z);
   const gx = Math.round(target.x);
   const gz = Math.round(target.z);
-  const cache = pathCacheFor(world);
-  const key = `${sx},${sz}->${gx},${gz}`;
+  let blocked = new Set(baseBlocked ?? staticBlockedCells(world));
+  for (const cell of extraBlocked) blocked.add(cell);
+  blocked = footprintAwareBlockedCells(world, blocked, footprint, extraBlocked.size === 0);
   const diagnostics = diagnosticsFor(world);
+  if (extraBlocked.size > 0) {
+    diagnostics.pathSearches += 1;
+    return findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked });
+  }
+
+  const cache = pathCacheFor(world);
+  const key = `${sx},${sz}->${gx},${gz}|${blockedSignature(blocked)}`;
   const cached = cache.get(key);
   if (cached) {
     diagnostics.pathCacheHits += 1;
@@ -336,23 +505,208 @@ function cachedPath(world: WorldState, start: Vec2, target: Vec2) {
   }
 
   diagnostics.pathSearches += 1;
-  const path = findPath(world.map, { x: sx, z: sz }, { x: gx, z: gz });
+  const path = findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked });
   cache.set(key, clonePath(path));
   diagnostics.pathCacheSize = cache.size;
   return path;
 }
 
-function placeBuilding(world: WorldState, playerId: PlayerId, buildingId: DefinitionId, at: Vec2): ResultCode {
+function footprintBlockCacheFor(world: WorldState) {
+  let cache = footprintBlockCacheByWorld.get(world);
+  if (!cache) {
+    cache = new Map();
+    footprintBlockCacheByWorld.set(world, cache);
+  }
+  return cache;
+}
+
+function terrainFootprintBlockCacheFor(world: WorldState) {
+  let cache = terrainFootprintBlockCacheByWorld.get(world);
+  if (!cache) {
+    cache = new Map();
+    terrainFootprintBlockCacheByWorld.set(world, cache);
+  }
+  return cache;
+}
+
+function terrainFootprintBlockedCells(world: WorldState, footprint: number) {
+  const cache = terrainFootprintBlockCacheFor(world);
+  const cached = cache.get(footprint);
+  if (cached) return cached;
+
+  const blocked = new Set<string>();
+  for (let z = 0; z < world.map.size; z += 1) {
+    for (let x = 0; x < world.map.size; x += 1) {
+      if (!isPassable(world.map, x, z)) markCentersInvalidatedByCell(blocked, x, z, footprint, world.map.size);
+      else if (footprintCells({ x, z }, footprint).some((cell) => !inBounds(cell.x, cell.z, world.map.size))) blocked.add(`${x},${z}`);
+    }
+  }
+  cache.set(footprint, blocked);
+  return blocked;
+}
+
+function footprintAwareBlockedCells(world: WorldState, blocked: Set<string>, footprint: number, cacheable = true) {
+  if (footprint <= 1) return blocked;
+  const cache = cacheable ? footprintBlockCacheFor(world) : undefined;
+  const signature = cacheable ? `${footprint}|${blockedSignature(blocked)}` : undefined;
+  const cached = signature ? cache?.get(signature) : undefined;
+  if (cached) return cached;
+
+  const expanded = new Set(terrainFootprintBlockedCells(world, footprint));
+  for (const cell of blocked) {
+    const [x, z] = cell.split(",").map(Number);
+    if (Number.isFinite(x) && Number.isFinite(z)) markCentersInvalidatedByCell(expanded, x, z, footprint, world.map.size);
+  }
+  if (signature) cache?.set(signature, expanded);
+  return expanded;
+}
+
+function markCentersInvalidatedByCell(blocked: Set<string>, x: number, z: number, footprint: number, mapSize: number) {
+  const offset = Math.floor(footprint / 2);
+  const minX = x - footprint + 1 + offset;
+  const maxX = x + offset;
+  const minZ = z - footprint + 1 + offset;
+  const maxZ = z + offset;
+  for (let centerZ = minZ; centerZ <= maxZ; centerZ += 1) {
+    for (let centerX = minX; centerX <= maxX; centerX += 1) {
+      if (inBounds(centerX, centerZ, mapSize)) blocked.add(`${centerX},${centerZ}`);
+    }
+  }
+}
+
+function assignFormationTargets(world: WorldState, units: Entity[], target: Vec2) {
+  const result = new Map<EntityId, Vec2>();
+  if (units.length <= 1) {
+    if (units[0]) result.set(units[0].id, target);
+    return result;
+  }
+
+  const centroid = {
+    x: units.reduce((sum, entity) => sum + entity.x, 0) / units.length,
+    z: units.reduce((sum, entity) => sum + entity.z, 0) / units.length,
+  };
+  const staticBlocked = staticBlockedCells(world);
+  const assigned = new Set<string>();
+  const sorted = [...units].sort((a, b) => {
+    const footprintDelta = entityFootprint(b) - entityFootprint(a);
+    if (footprintDelta !== 0) return footprintDelta;
+    const aSpeed = definitions[a.defId as DefinitionId]?.speedTicksPerCell ?? Number.POSITIVE_INFINITY;
+    const bSpeed = definitions[b.defId as DefinitionId]?.speedTicksPerCell ?? Number.POSITIVE_INFINITY;
+    return bSpeed - aSpeed || a.id - b.id;
+  });
+  for (const unit of sorted) {
+    const relative = {
+      x: Math.round(unit.x - centroid.x),
+      z: Math.round(unit.z - centroid.z),
+    };
+    const preferred = {
+      x: Math.round(target.x + relative.x),
+      z: Math.round(target.z + relative.z),
+    };
+    const candidate = nearestFormationCell(world, preferred, target, entityFootprint(unit), staticBlocked, assigned);
+    result.set(unit.id, candidate);
+    for (const cell of footprintCellKeys(candidate, entityFootprint(unit))) assigned.add(cell);
+  }
+  return result;
+}
+
+function nearestFormationCell(
+  world: WorldState,
+  preferred: Vec2,
+  commandTarget: Vec2,
+  footprint: number,
+  staticBlocked: Set<string>,
+  assigned: Set<string>,
+) {
+  let best: Vec2 | undefined;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let radius = 0; radius <= 8; radius += 1) {
+    for (let z = preferred.z - radius; z <= preferred.z + radius; z += 1) {
+      for (let x = preferred.x - radius; x <= preferred.x + radius; x += 1) {
+        const ring = Math.max(Math.abs(x - preferred.x), Math.abs(z - preferred.z));
+        if (ring !== radius) continue;
+        const point = { x, z };
+        if (!formationFootprintOpen(world, point, footprint, staticBlocked, assigned)) continue;
+        const score = Math.hypot(x - preferred.x, z - preferred.z) * 10 + Math.hypot(x - commandTarget.x, z - commandTarget.z);
+        if (score < bestScore) {
+          best = point;
+          bestScore = score;
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return { x: Math.round(commandTarget.x), z: Math.round(commandTarget.z) };
+}
+
+function formationFootprintOpen(world: WorldState, center: Vec2, footprint: number, staticBlocked: Set<string>, assigned: Set<string>) {
+  for (const cell of footprintCells(center, footprint)) {
+    const key = pathCellKey(cell);
+    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || assigned.has(key)) return false;
+  }
+  return true;
+}
+
+function staticBlockedCells(world: WorldState) {
+  const blocked = new Set<string>();
+  for (const entity of world.entities.values()) {
+    if (!entity.completed) continue;
+    if (entity.kind === "building" || entity.kind === "construction") {
+      const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
+      markFootprint(blocked, entity, def?.footprint ?? 2);
+    } else if (entity.kind === "resource") {
+      markFootprint(blocked, entity, 2);
+    }
+  }
+  return blocked;
+}
+
+function markFootprint(blocked: Set<string>, center: Vec2, footprint: number) {
+  for (const cell of footprintCellKeys(center, footprint)) blocked.add(cell);
+}
+
+function footprintCells(center: Vec2, footprint: number) {
+  const cells: Vec2[] = [];
+  const size = Math.max(1, Math.floor(footprint));
+  const x0 = Math.round(center.x - Math.floor(size / 2));
+  const z0 = Math.round(center.z - Math.floor(size / 2));
+  for (let z = z0; z < z0 + size; z += 1) {
+    for (let x = x0; x < x0 + size; x += 1) {
+      cells.push({ x, z });
+    }
+  }
+  return cells;
+}
+
+function footprintCellKeys(center: Vec2, footprint: number) {
+  return footprintCells(center, footprint).map((cell) => pathCellKey(cell));
+}
+
+function entityFootprint(entity: Entity) {
+  if (entity.defId === "silt_vein") return 2;
+  return Math.max(1, Math.floor(definitions[entity.defId].footprint));
+}
+
+function blockedSignature(blocked: Set<string>) {
+  let hash = 2166136261;
+  for (const item of [...blocked].sort()) {
+    for (let index = 0; index < item.length; index += 1) {
+      hash ^= item.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+  }
+  return (hash >>> 0).toString(16);
+}
+
+function enqueueBuilding(world: WorldState, playerId: PlayerId, buildingId: DefinitionId): ResultCode {
   const def = definitions[buildingId];
   const player = world.players[playerId];
-  if (!def || def.kind !== "building") return "INVALID_TARGET";
+  if (!def || def.kind !== "building" || buildingId === "core_hub") return "INVALID_TARGET";
   if (!hasPrerequisites(world, playerId, buildingId)) return "MISSING_PREREQUISITE";
   if (player.resources < def.cost) return "INSUFFICIENT_RESOURCES";
-  if (!canPlace(world, at, def.footprint, playerId)) return "INVALID_PLACEMENT";
+  if (!hasBuilding(world, playerId, "core_hub")) return "MISSING_PREREQUISITE";
   player.resources -= def.cost;
-  const site = addEntity(world, buildingId, "construction", playerId, Math.round(at.x), Math.round(at.z), false);
-  site.hp = Math.max(1, Math.floor(def.hp * 0.35));
-  site.queue.push({
+  player.buildingQueue.push({
     id: buildingId,
     remainingTicks: def.buildTicks,
     totalTicks: def.buildTicks,
@@ -360,6 +714,35 @@ function placeBuilding(world: WorldState, playerId: PlayerId, buildingId: Defini
     paidCost: def.cost,
     progressMilli: 0,
   });
+  return "OK";
+}
+
+function placeBuilding(world: WorldState, playerId: PlayerId, buildingId: DefinitionId, at: Vec2): ResultCode {
+  const def = definitions[buildingId];
+  const player = world.players[playerId];
+  if (!def || def.kind !== "building") return "INVALID_TARGET";
+  if (!hasPrerequisites(world, playerId, buildingId)) return "MISSING_PREREQUISITE";
+  if ((player.pendingPlacements[buildingId] ?? 0) <= 0) return "EMPTY_QUEUE";
+  if (!canPlace(world, at, def.footprint, playerId)) return "INVALID_PLACEMENT";
+  player.pendingPlacements[buildingId] = Math.max(0, (player.pendingPlacements[buildingId] ?? 0) - 1);
+  const building = addEntity(world, buildingId, "building", playerId, Math.round(at.x), Math.round(at.z), true);
+  pushEvent(world, "buildingComplete", "OK", building.id, undefined, undefined, def.label);
+  return "OK";
+}
+
+function cancelBuilding(world: WorldState, playerId: PlayerId, buildingId: DefinitionId | undefined, queueIndex: number): ResultCode {
+  const player = world.players[playerId];
+  if (buildingId && (player.pendingPlacements[buildingId] ?? 0) > 0) {
+    player.pendingPlacements[buildingId] = Math.max(0, (player.pendingPlacements[buildingId] ?? 0) - 1);
+    player.resources += definitions[buildingId].cost;
+    return "OK";
+  }
+
+  const index = buildingId ? player.buildingQueue.findIndex((item) => item.id === buildingId) : queueIndex;
+  const item = player.buildingQueue[index];
+  if (!item) return "EMPTY_QUEUE";
+  player.buildingQueue.splice(index, 1);
+  player.resources += refundFor(item, index);
   return "OK";
 }
 
@@ -398,6 +781,7 @@ function enqueueUpgrade(world: WorldState, playerId: PlayerId, producerId: Entit
   const player = world.players[playerId];
   if (!producer || producer.playerId !== playerId || producer.defId !== "assembly_dock") return "NO_PRODUCTION";
   if (player.upgrades.reinforced_permit) return "ALREADY_RESEARCHED";
+  if (!hasBuilding(world, playerId, "tech_foundry")) return "MISSING_PREREQUISITE";
   if (player.resources < 900) return "INSUFFICIENT_RESOURCES";
   player.resources -= 900;
   producer.queue.push({
@@ -463,65 +847,186 @@ function canPlace(world: WorldState, at: Vec2, footprint: number, playerId: Play
       }
     }
   }
-  return [...world.entities.values()].some((entity) => {
-    if (entity.playerId !== playerId || !entity.completed || entity.defId === "silt_vein") return false;
-    const network = entity.defId === "core_hub" ? 11 : entity.defId === "relay_pylon" ? 9 : 0;
-    return network > 0 && distance(entity, at) <= network;
-  });
+  return connectedConstructionSources(world, playerId).some((entity) => distance(entity, at) <= constructionNetworkRange(entity));
+}
+
+function connectedConstructionSources(world: WorldState, playerId: PlayerId) {
+  const sources = sortedEntities(world).filter(
+    (entity) => entity.playerId === playerId && entity.completed && constructionNetworkRange(entity) > 0,
+  );
+  const connected = new Map<EntityId, Entity>();
+  for (const source of sources) {
+    if (source.defId === "core_hub") connected.set(source.id, source);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const source of sources) {
+      if (connected.has(source.id) || source.defId !== "relay_pylon") continue;
+      const linked = [...connected.values()].some((anchor) => distance(anchor, source) <= constructionNetworkRange(anchor));
+      if (linked) {
+        connected.set(source.id, source);
+        changed = true;
+      }
+    }
+  }
+
+  return [...connected.values()];
+}
+
+function constructionNetworkRange(entity: Entity) {
+  if (entity.defId === "core_hub") return 11;
+  if (entity.defId === "relay_pylon") return 9;
+  return 0;
 }
 
 function updateOrders(world: WorldState) {
-  for (const entity of sortedEntities(world)) {
+  const staticBlocked = staticBlockedCells(world);
+  const occupied = dynamicUnitCells(world);
+  const reserved: TrafficReservations = new Map();
+  for (const entity of trafficSortedUnits(world)) {
     if (!entity.completed || entity.kind !== "unit") continue;
     if (entity.cooldown && entity.cooldown > 0) entity.cooldown -= 1;
+    tickNavigationState(entity);
+    if (entity.order.kind === "idle" && entity.movement) {
+      const completedYieldMove = advanceActiveMovement(entity, occupied);
+      if (!completedYieldMove) {
+        updateEntityFacing(world, entity);
+        continue;
+      }
+    }
+    if (entity.order.kind === "idle" && !entity.movement) clearTrafficBlock(entity);
+    if (entity.defId === "silt_harvester" && entity.order.kind === "idle") {
+      const resource = nearestResource(world, entity);
+      if (resource) {
+        entity.order = { kind: "gather", targetId: resource.id, phase: "to_node", timer: 0 };
+      }
+    }
+    if (entity.order.kind === "attack" && shouldResumeAttackMove(world, entity)) {
+      resumeAttackMove(world, entity);
+    }
+    if (entity.order.kind === "attack") {
+      followAttackTarget(world, entity, staticBlocked, occupied, reserved);
+    }
     if (entity.order.kind === "move" || entity.order.kind === "attackMove") {
       if (entity.order.kind === "attackMove") {
         const target = nearestEnemy(world, entity, 8);
         if (target) {
-          entity.order = { kind: "attack", targetId: target.id };
+          stopMovement(entity);
+          entity.order = { kind: "attack", targetId: target.id, resumeAttackMove: cloneAttackMoveIntent(entity.order) };
+          updateEntityFacing(world, entity);
           continue;
         }
       }
-      followPath(entity);
+      followPath(world, entity, staticBlocked, occupied, reserved);
     } else if (entity.order.kind === "gather") {
-      updateGather(world, entity);
+      updateGather(world, entity, staticBlocked, occupied, reserved);
     }
+    updateEntityFacing(world, entity);
   }
+  recordTrafficBlockedUnits(world);
 }
 
-function followPath(entity: Entity) {
+function followPath(world: WorldState, entity: Entity, staticBlocked: Set<string>, occupied: Set<string>, reserved: TrafficReservations) {
   if (entity.order.kind !== "move" && entity.order.kind !== "attackMove") return;
+  let advancedExistingSegment = false;
+  if (entity.movement) {
+    advancedExistingSegment = true;
+    const completed = advanceActiveMovement(entity, occupied);
+    if (!completed) return;
+  }
   const next = entity.order.path[entity.order.cursor];
   if (!next) {
+    clearTrafficBlock(entity);
     entity.order = { kind: "idle" };
     return;
   }
+  if (!areAdjacentCells(entity, next)) {
+    entity.order = makeMoveOrder(world, entity, entity.order.target, entity.order.kind, dynamicBlockersExcept(entity, occupied), staticBlocked, entity.order.paceTicksPerCell);
+    return;
+  }
   const def = definitions[entity.defId as DefinitionId];
-  const ticks = def.speedTicksPerCell ?? 8;
-  entity.moveTimer = (entity.moveTimer ?? 0) + 1;
-  if (entity.moveTimer < ticks) return;
-  entity.moveTimer = 0;
-  entity.x = next.x;
-  entity.z = next.z;
-  entity.order.cursor += 1;
+  if (staticBlocked.has(pathCellKey(next))) {
+    entity.order = makeMoveOrder(world, entity, entity.order.target, entity.order.kind, undefined, staticBlocked, entity.order.paceTicksPerCell);
+    return;
+  }
+  if (!reserveMoveCell(entity, next, occupied, reserved)) {
+    handleBlockedPath(world, entity, next, entity.order.target, staticBlocked, occupied, reserved);
+    return;
+  }
+  clearTrafficBlock(entity);
+  beginMovementSegment(entity, next, movementPaceTicks(entity, def.speedTicksPerCell ?? 8), occupied, "path");
+  if (!advancedExistingSegment) advanceActiveMovement(entity, occupied);
 }
 
-function updateGather(world: WorldState, harvester: Entity) {
+function shouldResumeAttackMove(world: WorldState, entity: Entity) {
+  if (entity.order.kind !== "attack" || !entity.order.resumeAttackMove) return false;
+  const target = world.entities.get(entity.order.targetId);
+  if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) return true;
+  return distance(entity, target) > 9;
+}
+
+function resumeAttackMove(world: WorldState, entity: Entity) {
+  if (entity.order.kind !== "attack" || !entity.order.resumeAttackMove) return;
+  const intent = entity.order.resumeAttackMove;
+  stopMovement(entity);
+  entity.order = makeMoveOrder(world, entity, intent.target, "attackMove", undefined, undefined, intent.paceTicksPerCell);
+}
+
+function followAttackTarget(world: WorldState, entity: Entity, staticBlocked: Set<string>, occupied: Set<string>, reserved: TrafficReservations) {
+  if (entity.order.kind !== "attack") return;
+  const target = world.entities.get(entity.order.targetId);
+  if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) {
+    clearTrafficBlock(entity);
+    return;
+  }
+  const def = definitions[entity.defId as DefinitionId];
+  const weapon = def.weaponId ? weapons[def.weaponId] : undefined;
+  if (!weapon || distance(entity, target) <= weapon.range) {
+    clearTrafficBlock(entity);
+    return;
+  }
+  if (entity.order.resumeAttackMove && distance(entity, target) > 9) {
+    resumeAttackMove(world, entity);
+    return;
+  }
+  stepTowardTarget(world, entity, { x: target.x, z: target.z }, staticBlocked, occupied, reserved);
+}
+
+function cloneAttackMoveIntent(order: Extract<EntityOrder, { kind: "attackMove" }>) {
+  return {
+    target: { ...order.target },
+    path: clonePath(order.path),
+    cursor: order.cursor,
+    paceTicksPerCell: order.paceTicksPerCell,
+  };
+}
+
+function updateGather(world: WorldState, harvester: Entity, staticBlocked: Set<string>, occupied: Set<string>, reserved: TrafficReservations) {
   if (harvester.order.kind !== "gather") return;
   const node = world.entities.get(harvester.order.targetId);
   if (!node || node.kind !== "resource" || (node.resources ?? 0) <= 0) {
     harvester.order = { kind: "idle" };
+    clearTrafficBlock(harvester);
     return;
   }
   if (harvester.order.phase === "to_node") {
-    if (distance(harvester, node) > 2) {
+    const dock = nearestServiceCell(world, harvester, node, staticBlocked, occupied, reserved);
+    if (!dock) {
+      clearTrafficBlock(harvester);
+      return;
+    }
+    if (!sameRoundedCell(harvester, dock) || harvester.movement) {
       harvester.order = { ...harvester.order, phase: "to_node" };
-      stepTowardTarget(world, harvester, { x: node.x, z: node.z });
+      stepTowardTarget(world, harvester, dock, staticBlocked, occupied, reserved);
     } else {
+      clearTrafficBlock(harvester);
       harvester.order.phase = "harvesting";
       harvester.order.timer = HARVEST_TICKS;
     }
   } else if (harvester.order.phase === "harvesting") {
+    clearTrafficBlock(harvester);
     harvester.order.timer -= 1;
     if (harvester.order.timer <= 0) {
       const take = Math.min(RESOURCE_CAPACITY, node.resources ?? 0);
@@ -531,14 +1036,24 @@ function updateGather(world: WorldState, harvester: Entity) {
     }
   } else if (harvester.order.phase === "to_refinery") {
     const refinery = nearestOwnBuilding(world, harvester, "rectifier");
-    if (!refinery) return;
-    if (distance(harvester, refinery) > 2) {
-      stepTowardTarget(world, harvester, { x: refinery.x, z: refinery.z });
+    if (!refinery) {
+      clearTrafficBlock(harvester);
+      return;
+    }
+    const dock = nearestServiceCell(world, harvester, refinery, staticBlocked, occupied, reserved);
+    if (!dock) {
+      clearTrafficBlock(harvester);
+      return;
+    }
+    if (!sameRoundedCell(harvester, dock) || harvester.movement) {
+      stepTowardTarget(world, harvester, dock, staticBlocked, occupied, reserved);
     } else {
+      clearTrafficBlock(harvester);
       harvester.order.phase = "unloading";
       harvester.order.timer = UNLOAD_TICKS;
     }
   } else if (harvester.order.phase === "unloading") {
+    clearTrafficBlock(harvester);
     harvester.order.timer -= 1;
     if (harvester.order.timer <= 0) {
       world.players[harvester.playerId as PlayerId].resources += harvester.cargo ?? 0;
@@ -548,33 +1063,632 @@ function updateGather(world: WorldState, harvester: Entity) {
   }
 }
 
-function stepTowardTarget(world: WorldState, entity: Entity, target: Vec2) {
-  const move = makeMoveOrder(world, entity, target, "move");
-  if (move.kind === "move") stepTowardOnPath(entity, move.path);
+function sameRoundedCell(a: Vec2, b: Vec2) {
+  return Math.round(a.x) === Math.round(b.x) && Math.round(a.z) === Math.round(b.z);
 }
 
-function stepTowardOnPath(entity: Entity, path: Vec2[]) {
+function nearestServiceCell(
+  world: WorldState,
+  entity: Entity,
+  target: Entity,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  const ownCells = occupiedCellKeys(entity);
+  const targetFootprint = entityFootprint(target);
+  const searchRadius = Math.max(6, entityFootprint(entity) + targetFootprint + 3);
+  const center = { x: Math.round(target.x), z: Math.round(target.z) };
+  let best: Vec2 | undefined;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (let radius = 1; radius <= searchRadius; radius += 1) {
+    for (let z = center.z - radius; z <= center.z + radius; z += 1) {
+      for (let x = center.x - radius; x <= center.x + radius; x += 1) {
+        const ring = Math.max(Math.abs(x - center.x), Math.abs(z - center.z));
+        if (ring !== radius) continue;
+        const candidate = { x, z };
+        if (!trafficFootprintOpen(world, entity, candidate, staticBlocked, occupied, reserved, ownCells)) continue;
+        const score = Math.hypot(x - entity.x, z - entity.z) * 4 + Math.hypot(x - target.x, z - target.z);
+        if (score < bestScore) {
+          best = candidate;
+          bestScore = score;
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return undefined;
+}
+
+function stepTowardTarget(
+  world: WorldState,
+  entity: Entity,
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  let advancedExistingSegment = false;
+  if (entity.movement) {
+    advancedExistingSegment = true;
+    const completed = advanceActiveMovement(entity, occupied);
+    if (!completed) return;
+  }
+  const move = makeMoveOrder(world, entity, target, "move", undefined, staticBlocked);
+  if (move.kind === "move") stepTowardOnPath(world, entity, move.path, target, staticBlocked, occupied, reserved, !advancedExistingSegment);
+}
+
+function stepTowardOnPath(
+  world: WorldState,
+  entity: Entity,
+  path: Vec2[],
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+  advanceImmediately = true,
+) {
   const def = definitions[entity.defId as DefinitionId];
-  entity.moveTimer = (entity.moveTimer ?? 0) + 1;
-  if (entity.moveTimer < (def.speedTicksPerCell ?? 8)) return;
-  entity.moveTimer = 0;
   const next = path[0];
   if (!next) return;
-  entity.x = next.x;
-  entity.z = next.z;
+  if (!reserveMoveCell(entity, next, occupied, reserved)) {
+    handleBlockedPath(world, entity, next, target, staticBlocked, occupied, reserved);
+    return;
+  }
+  clearTrafficBlock(entity);
+  beginMovementSegment(entity, next, def.speedTicksPerCell ?? 8, occupied, "path");
+  if (advanceImmediately) advanceActiveMovement(entity, occupied);
+}
+
+function dynamicUnitCells(world: WorldState) {
+  const occupied = new Set<string>();
+  for (const entity of world.entities.values()) {
+    if (entity.kind === "unit" && entity.completed) {
+      for (const cell of occupiedCellKeys(entity)) occupied.add(cell);
+    }
+  }
+  return occupied;
+}
+
+function dynamicBlockersExcept(entity: Entity, occupied: Set<string>) {
+  const blocked = new Set(occupied);
+  for (const cell of occupiedCellKeys(entity)) blocked.delete(cell);
+  return blocked;
+}
+
+function reserveMoveCell(entity: Entity, next: Vec2, occupied: Set<string>, reserved: TrafficReservations) {
+  const ownCells = occupiedCellKeys(entity);
+  const nextCells = footprintCellKeys(next, entityFootprint(entity));
+  if (nextCells.some((key) => reserved.has(key))) return false;
+  if (nextCells.some((key) => occupied.has(key) && !ownCells.has(key))) return false;
+  const reservationKeys = movementReservationKeys(entity, next);
+  if (reservationKeys.some((key) => reserved.has(key))) return false;
+  for (const key of nextCells) reserved.set(key, entity.id);
+  for (const key of reservationKeys) reserved.set(key, entity.id);
+  return true;
+}
+
+function beginMovementSegment(entity: Entity, next: Vec2, baseTicks: number, occupied: Set<string>, mode: "path" | "detour") {
+  const from = { x: entity.x, z: entity.z };
+  const distanceCells = Math.max(0.001, Math.hypot(next.x - from.x, next.z - from.z));
+  entity.movement = {
+    mode,
+    from,
+    to: { x: next.x, z: next.z },
+    progressMilli: 0,
+    durationTicks: Math.max(1, Math.ceil(baseTicks * distanceCells)),
+  };
+  for (const cell of occupiedCellKeys(entity)) occupied.add(cell);
+  entity.bodyHeading = entity.bodyHeading ?? headingBetween(from, next);
+  entity.turretHeading = entity.turretHeading ?? entity.bodyHeading;
+}
+
+function advanceActiveMovement(entity: Entity, occupied: Set<string>) {
+  const movement = entity.movement;
+  if (!movement) return false;
+  const beforeCells = occupiedCellKeys(entity);
+  const speedMilli = Math.ceil(1000 / Math.max(1, movement.durationTicks));
+  movement.progressMilli = Math.min(1000, movement.progressMilli + speedMilli);
+  const progress = movement.progressMilli / 1000;
+  entity.x = roundCoord(lerp(movement.from.x, movement.to.x, progress));
+  entity.z = roundCoord(lerp(movement.from.z, movement.to.z, progress));
+  const targetHeading = headingBetween(movement.from, movement.to);
+  entity.bodyHeading = turnTowardsAngle(entity.bodyHeading ?? targetHeading, targetHeading, bodyTurnRate(entity));
+
+  if (movement.progressMilli >= 1000) {
+    entity.x = movement.to.x;
+    entity.z = movement.to.z;
+    entity.movement = undefined;
+    entity.moveTimer = 0;
+    if (movement.mode === "path" && (entity.order.kind === "move" || entity.order.kind === "attackMove")) entity.order.cursor += 1;
+  }
+
+  for (const cell of beforeCells) occupied.delete(cell);
+  for (const cell of occupiedCellKeys(entity)) occupied.add(cell);
+  return !entity.movement;
+}
+
+function stopMovement(entity: Entity) {
+  entity.movement = undefined;
+  entity.moveTimer = 0;
+  clearTrafficBlock(entity);
+}
+
+function occupiedCellKeys(entity: Entity) {
+  const cells = new Set<string>(footprintCellKeys(entity, entityFootprint(entity)));
+  if (entity.movement) {
+    for (const cell of footprintCellKeys(entity.movement.from, entityFootprint(entity))) cells.add(cell);
+    for (const cell of footprintCellKeys(entity.movement.to, entityFootprint(entity))) cells.add(cell);
+  }
+  return cells;
+}
+
+function movementReservationKeys(entity: Entity, next: Vec2) {
+  const from = { x: Math.round(entity.x), z: Math.round(entity.z) };
+  const to = { x: Math.round(next.x), z: Math.round(next.z) };
+  const keys = [`edge:${from.x},${from.z}->${to.x},${to.z}`, `edge:${to.x},${to.z}->${from.x},${from.z}`];
+  if (Math.abs(to.x - from.x) === 1 && Math.abs(to.z - from.z) === 1) {
+    keys.push(`diag:${Math.min(from.x, to.x)},${Math.min(from.z, to.z)}:${Math.max(from.x, to.x)},${Math.max(from.z, to.z)}`);
+  }
+  return keys;
+}
+
+type MoveBlockerClassification =
+  | { kind: "clear" }
+  | { kind: "reservedFriendly"; blocker: Entity }
+  | { kind: "evacuatingFriendly"; blocker: Entity }
+  | { kind: "movableIdleFriendly"; blocker: Entity }
+  | { kind: "busyFriendly"; blocker: Entity }
+  | { kind: "hardBlocked" };
+
+function handleBlockedPath(
+  world: WorldState,
+  entity: Entity,
+  next: Vec2,
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  const navigation = navigationState(entity);
+  navigation.blockedTicks += 1;
+  const diagnostics = diagnosticsFor(world);
+  diagnostics.trafficMaxBlockedTicks = Math.max(diagnostics.trafficMaxBlockedTicks, navigation.blockedTicks);
+  updateEntityFacing(world, entity);
+  const blocker = classifyMoveBlocker(world, entity, next, staticBlocked, occupied, reserved);
+  if (blocker.kind === "clear") {
+    clearTrafficBlock(entity);
+    return;
+  }
+  if (blocker.kind === "reservedFriendly") {
+    navigation.blockedBy = blocker.blocker.id;
+    navigation.blockedReason = "reservation";
+    navigation.yieldUntilTick = world.tick + MOVING_BLOCKER_YIELD_TICKS;
+    return;
+  }
+  if (blocker.kind === "evacuatingFriendly") {
+    if (navigation.blockedBy !== blocker.blocker.id) navigation.blockedBy = blocker.blocker.id;
+    navigation.blockedReason = undefined;
+    navigation.yieldUntilTick = world.tick + MOVING_BLOCKER_YIELD_TICKS;
+    return;
+  } else if (blocker.kind === "movableIdleFriendly" && requestIdleBlockerYield(world, entity, blocker.blocker, next, target, staticBlocked, occupied, reserved)) {
+    navigation.blockedBy = blocker.blocker.id;
+    navigation.blockedReason = undefined;
+    navigation.yieldUntilTick = world.tick + MOVING_BLOCKER_YIELD_TICKS;
+    return;
+  } else {
+    navigation.blockedBy = undefined;
+    navigation.blockedReason = undefined;
+    navigation.yieldUntilTick = undefined;
+  }
+  if (navigation.blockedTicks <= 3) return;
+
+  const def = definitions[entity.defId as DefinitionId];
+  if (navigation.detourCooldownTicks <= 0) {
+    const detour = localDetourTarget(world, entity, next, target, staticBlocked, occupied, reserved);
+    if (detour) {
+      navigation.detourCooldownTicks = 8;
+      diagnosticsFor(world).trafficDetourSegments += 1;
+      beginMovementSegment(entity, detour, Math.max(2, Math.ceil(movementPaceTicks(entity, def.speedTicksPerCell ?? 8) * 0.75)), occupied, "detour");
+      advanceActiveMovement(entity, occupied);
+      return;
+    }
+  }
+
+  if (navigation.blockedTicks % 5 === 0 && (entity.order.kind === "move" || entity.order.kind === "attackMove")) {
+    entity.order = makeMoveOrder(world, entity, entity.order.target, entity.order.kind, dynamicBlockersExcept(entity, occupied), staticBlocked, entity.order.paceTicksPerCell);
+  }
+}
+
+function classifyMoveBlocker(
+  world: WorldState,
+  entity: Entity,
+  next: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+): MoveBlockerClassification {
+  const ownCells = occupiedCellKeys(entity);
+  if (trafficFootprintOpen(world, entity, next, staticBlocked, occupied, reserved, ownCells)) return { kind: "clear" };
+  const reservationBlocker = friendlyReservationBlockerForMove(world, entity, next, reserved);
+  if (reservationBlocker) return { kind: "reservedFriendly", blocker: reservationBlocker };
+  const blocker = friendlyBlockerForMove(world, entity, next);
+  if (!blocker) return { kind: "hardBlocked" };
+  if (shouldWaitForMovingBlocker(entity, blocker, next)) return { kind: "evacuatingFriendly", blocker };
+  if (blocker.order.kind === "idle" && !blocker.movement && blocker.defId !== "silt_harvester") return { kind: "movableIdleFriendly", blocker };
+  return { kind: "busyFriendly", blocker };
+}
+
+function friendlyReservationBlockerForMove(world: WorldState, entity: Entity, next: Vec2, reserved: TrafficReservations) {
+  const ownerId = reservationOwnerForMove(entity, next, reserved);
+  const blocker = ownerId ? world.entities.get(ownerId) : undefined;
+  if (!blocker || blocker.id === entity.id || blocker.kind !== "unit" || !blocker.completed || blocker.playerId !== entity.playerId) return undefined;
+  return blocker;
+}
+
+function reservationOwnerForMove(entity: Entity, next: Vec2, reserved: TrafficReservations) {
+  const nextCells = footprintCellKeys(next, entityFootprint(entity));
+  for (const key of nextCells) {
+    const ownerId = reserved.get(key);
+    if (ownerId !== undefined && ownerId !== entity.id) return ownerId;
+  }
+  for (const key of movementReservationKeys(entity, next)) {
+    const ownerId = reserved.get(key);
+    if (ownerId !== undefined && ownerId !== entity.id) return ownerId;
+  }
+  return undefined;
+}
+
+function friendlyBlockerForMove(world: WorldState, entity: Entity, next: Vec2) {
+  const nextCells = new Set(footprintCellKeys(next, entityFootprint(entity)));
+  const ownCells = occupiedCellKeys(entity);
+  return sortedEntities(world).find((candidate) => {
+    if (candidate.id === entity.id || candidate.kind !== "unit" || !candidate.completed || candidate.playerId !== entity.playerId) return false;
+    for (const cell of occupiedCellKeys(candidate)) {
+      if (nextCells.has(cell) && !ownCells.has(cell)) return true;
+    }
+    return false;
+  });
+}
+
+function shouldWaitForMovingBlocker(entity: Entity, blocker: Entity, next: Vec2) {
+  if (!blocker.movement) return false;
+  if (blocker.order.kind === "attack" || blocker.order.kind === "gather") return false;
+  const wantedCells = new Set(footprintCellKeys(next, entityFootprint(entity)));
+  const blockerFromCells = footprintCellKeys(blocker.movement.from, entityFootprint(blocker));
+  const blockerToCells = footprintCellKeys(blocker.movement.to, entityFootprint(blocker));
+  return blockerFromCells.some((cell) => wantedCells.has(cell)) && blockerToCells.every((cell) => !wantedCells.has(cell));
+}
+
+function requestIdleBlockerYield(
+  world: WorldState,
+  entity: Entity,
+  blocker: Entity,
+  next: Vec2,
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  if (blocker.order.kind !== "idle" || blocker.movement) return false;
+  if (blocker.defId === "silt_harvester") return false;
+  const yieldTarget = idleBlockerYieldTarget(world, entity, blocker, next, target, staticBlocked, occupied, reserved);
+  if (!yieldTarget) return false;
+  const blockerNavigation = navigationState(blocker);
+  blockerNavigation.detourCooldownTicks = Math.max(blockerNavigation.detourCooldownTicks, MOVING_BLOCKER_YIELD_TICKS);
+  clearTrafficBlock(blocker);
+  const def = definitions[blocker.defId as DefinitionId];
+  const diagnostics = diagnosticsFor(world);
+  diagnostics.trafficYieldRequests += 1;
+  diagnostics.trafficDetourSegments += 1;
+  beginMovementSegment(blocker, yieldTarget, Math.max(2, Math.ceil((def.speedTicksPerCell ?? 8) * 0.75)), occupied, "detour");
+  return true;
+}
+
+function idleBlockerYieldTarget(
+  world: WorldState,
+  entity: Entity,
+  blocker: Entity,
+  next: Vec2,
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  const origin = { x: Math.round(blocker.x), z: Math.round(blocker.z) };
+  const ownCells = occupiedCellKeys(blocker);
+  const wantedCells = new Set(footprintCellKeys(next, entityFootprint(entity)));
+  const moverDx = Math.sign(Math.round(next.x) - Math.round(entity.x));
+  const moverDz = Math.sign(Math.round(next.z) - Math.round(entity.z));
+  const candidates = [
+    { x: 0, z: -1 },
+    { x: 1, z: 0 },
+    { x: 0, z: 1 },
+    { x: -1, z: 0 },
+    { x: 1, z: -1 },
+    { x: 1, z: 1 },
+    { x: -1, z: 1 },
+    { x: -1, z: -1 },
+  ]
+    .map((direction) => ({ x: origin.x + direction.x, z: origin.z + direction.z, direction }))
+    .filter(({ x, z }) => !footprintCellKeys({ x, z }, entityFootprint(blocker)).some((cell) => wantedCells.has(cell)))
+    .filter((candidate) => canStepIntoLocalCell(world, blocker, origin, candidate, staticBlocked, occupied, reserved, ownCells))
+    .map((candidate) => {
+      const forwardPenalty = candidate.direction.x === moverDx && candidate.direction.z === moverDz ? 80 : 0;
+      const backtrackPenalty = candidate.direction.x === -moverDx && candidate.direction.z === -moverDz ? 35 : 0;
+      return {
+        candidate: { x: candidate.x, z: candidate.z },
+        score:
+          forwardPenalty +
+          backtrackPenalty +
+          Math.hypot(candidate.x - origin.x, candidate.z - origin.z) * 10 +
+          Math.max(0, 4 - Math.hypot(candidate.x - target.x, candidate.z - target.z)),
+      };
+    })
+    .sort((a, b) => a.score - b.score || a.candidate.z - b.candidate.z || a.candidate.x - b.candidate.x);
+  return candidates[0]?.candidate;
+}
+
+function localDetourTarget(
+  world: WorldState,
+  entity: Entity,
+  next: Vec2,
+  target: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+) {
+  const origin = { x: Math.round(entity.x), z: Math.round(entity.z) };
+  const ownCells = occupiedCellKeys(entity);
+  const candidates = [
+    { x: 0, z: -1 },
+    { x: 1, z: 0 },
+    { x: 0, z: 1 },
+    { x: -1, z: 0 },
+    { x: 1, z: -1 },
+    { x: 1, z: 1 },
+    { x: -1, z: 1 },
+    { x: -1, z: -1 },
+  ]
+    .map((direction) => ({ x: origin.x + direction.x, z: origin.z + direction.z }))
+    .filter((candidate) => pathCellKey(candidate) !== pathCellKey(next))
+    .filter((candidate) => canStepIntoLocalCell(world, entity, origin, candidate, staticBlocked, occupied, reserved, ownCells))
+    .map((candidate) => ({
+      candidate,
+      score:
+        Math.hypot(candidate.x - target.x, candidate.z - target.z) * 8 +
+        Math.hypot(candidate.x - next.x, candidate.z - next.z) * 3 +
+        Math.hypot(candidate.x - origin.x, candidate.z - origin.z),
+    }))
+    .sort((a, b) => a.score - b.score || a.candidate.z - b.candidate.z || a.candidate.x - b.candidate.x);
+
+  return candidates[0]?.candidate;
+}
+
+function canStepIntoLocalCell(
+  world: WorldState,
+  entity: Entity,
+  origin: Vec2,
+  candidate: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+  ownCells: Set<string>,
+) {
+  if (!trafficFootprintOpen(world, entity, candidate, staticBlocked, occupied, reserved, ownCells)) return false;
+  const dx = candidate.x - origin.x;
+  const dz = candidate.z - origin.z;
+  if (dx !== 0 && dz !== 0) {
+    return (
+      trafficFootprintOpen(world, entity, { x: origin.x + dx, z: origin.z }, staticBlocked, occupied, reserved, ownCells) &&
+      trafficFootprintOpen(world, entity, { x: origin.x, z: origin.z + dz }, staticBlocked, occupied, reserved, ownCells)
+    );
+  }
+  return true;
+}
+
+function trafficFootprintOpen(
+  world: WorldState,
+  entity: Entity,
+  center: Vec2,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  reserved: TrafficReservations,
+  ownCells: Set<string>,
+) {
+  for (const cell of footprintCells(center, entityFootprint(entity))) {
+    const key = pathCellKey(cell);
+    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || reserved.has(key)) return false;
+    if (occupied.has(key) && !ownCells.has(key)) return false;
+  }
+  return true;
+}
+
+function areAdjacentCells(from: Vec2, to: Vec2) {
+  const dx = Math.abs(Math.round(from.x) - Math.round(to.x));
+  const dz = Math.abs(Math.round(from.z) - Math.round(to.z));
+  return Math.max(dx, dz) === 1;
+}
+
+function tickNavigationState(entity: Entity) {
+  const navigation = navigationState(entity);
+  if (navigation.detourCooldownTicks > 0) navigation.detourCooldownTicks -= 1;
+}
+
+function clearTrafficBlock(entity: Entity) {
+  const navigation = navigationState(entity);
+  navigation.blockedTicks = 0;
+  navigation.blockedBy = undefined;
+  navigation.blockedReason = undefined;
+  navigation.yieldUntilTick = undefined;
+}
+
+function navigationState(entity: Entity) {
+  entity.navigation ??= { blockedTicks: 0, detourCooldownTicks: 0 };
+  return entity.navigation;
+}
+
+function movementPaceTicks(entity: Entity, fallback: number) {
+  if ((entity.order.kind === "move" || entity.order.kind === "attackMove") && entity.order.paceTicksPerCell) return Math.max(fallback, entity.order.paceTicksPerCell);
+  return fallback;
+}
+
+function trafficSortedUnits(world: WorldState) {
+  return sortedEntities(world)
+    .filter((entity) => entity.completed && entity.kind === "unit")
+    .sort((a, b) => trafficMovePriority(b) - trafficMovePriority(a) || a.id - b.id);
+}
+
+function trafficMovePriority(entity: Entity) {
+  const def = definitions[entity.defId as DefinitionId];
+  const footprint = entityFootprint(entity);
+  const speedTicks = def.speedTicksPerCell ?? 8;
+  const navigation = entity.navigation;
+  const movingBias = entity.movement ? 900 : 0;
+  const blockedBias = Math.min(20, navigation?.blockedTicks ?? 0) * 35;
+  const orderBias = entity.order.kind === "move" || entity.order.kind === "attackMove" || entity.order.kind === "gather" ? 120 : 0;
+  const combatBias = entity.order.kind === "attack" ? 40 : 0;
+  return movingBias + blockedBias + orderBias + combatBias + footprint * 140 + speedTicks * 10;
+}
+
+function updateEntityFacing(world: WorldState, entity: Entity, combatTarget?: Entity) {
+  if (entity.kind !== "unit") return;
+  const weaponTarget = combatTarget ? { x: combatTarget.x, z: combatTarget.z } : weaponFacingPoint(world, entity);
+  const bodyTarget = entity.movement?.to ?? (!hasIndependentTurret(entity) ? weaponTarget : undefined);
+  if (bodyTarget) {
+    const desired = headingBetween(entity, bodyTarget);
+    entity.bodyHeading = turnTowardsAngle(entity.bodyHeading ?? desired, desired, bodyTurnRate(entity));
+  }
+
+  const turretTarget = weaponTarget ?? bodyTarget;
+  if (hasIndependentTurret(entity) && turretTarget) {
+    const desired = headingBetween(entity, turretTarget);
+    entity.turretHeading = turnTowardsAngle(entity.turretHeading ?? desired, desired, turretTurnRate(entity));
+  } else {
+    entity.turretHeading = entity.bodyHeading;
+  }
+}
+
+function weaponFacingPoint(world: WorldState, entity: Entity) {
+  if (entity.order.kind === "attack") {
+    const target = world.entities.get(entity.order.targetId);
+    if (target) return { x: target.x, z: target.z };
+  }
+  if (entity.order.kind === "move" || entity.order.kind === "attackMove") return entity.order.path[entity.order.cursor] ?? entity.order.target;
+  if (entity.order.kind === "gather") {
+    const target = world.entities.get(entity.order.targetId);
+    if (target) return { x: target.x, z: target.z };
+  }
+  return undefined;
+}
+
+function hasIndependentTurret(entity: Entity) {
+  return entity.defId === "mantle_tank";
+}
+
+function bodyTurnRate(entity: Entity) {
+  const def = definitions[entity.defId as DefinitionId];
+  if (def.armor === "personnel") return 0.42;
+  if (def.armor === "light") return 0.3;
+  if (def.armor === "utility") return 0.2;
+  return 0.18;
+}
+
+function turretTurnRate(entity: Entity) {
+  return 0.28;
+}
+
+function headingBetween(from: Vec2, to: Vec2) {
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  return Math.hypot(dx, dz) < 0.001 ? 0 : Math.atan2(-dx, -dz);
+}
+
+function turnTowardsAngle(current: number, target: number, maxStep: number) {
+  const delta = normalizeAngle(target - current);
+  if (Math.abs(delta) <= maxStep) return normalizeAngle(target);
+  return normalizeAngle(current + Math.sign(delta) * maxStep);
+}
+
+function normalizeAngle(value: number) {
+  let angle = value;
+  while (angle <= -Math.PI) angle += Math.PI * 2;
+  while (angle > Math.PI) angle -= Math.PI * 2;
+  return angle;
+}
+
+function lerp(from: number, to: number, t: number) {
+  return from + (to - from) * t;
+}
+
+function roundCoord(value: number) {
+  return Math.round(value * 1000) / 1000;
+}
+
+function cellCoord(value: number) {
+  return Math.max(0, Math.min(MAP_SIZE - 1, Math.round(value)));
+}
+
+function cloneSnapshotEntity(entity: Entity): Entity {
+  return {
+    ...entity,
+    queue: entity.queue.map((item) => ({ ...item })),
+    order: cloneOrder(entity.order),
+    movement: entity.movement
+      ? {
+          mode: entity.movement.mode,
+          from: { ...entity.movement.from },
+          to: { ...entity.movement.to },
+          progressMilli: entity.movement.progressMilli,
+          durationTicks: entity.movement.durationTicks,
+        }
+      : undefined,
+    navigation: entity.navigation ? { ...entity.navigation } : undefined,
+    rally: entity.rally ? { ...entity.rally } : undefined,
+  };
+}
+
+function cloneOrder(order: EntityOrder): EntityOrder {
+  if (order.kind === "move" || order.kind === "attackMove") {
+    return {
+      ...order,
+      target: { ...order.target },
+      path: order.path.map((point) => ({ ...point })),
+    };
+  }
+  if (order.kind === "attack" && order.resumeAttackMove) {
+    return {
+      ...order,
+      resumeAttackMove: {
+        target: { ...order.resumeAttackMove.target },
+        path: order.resumeAttackMove.path.map((point) => ({ ...point })),
+        cursor: order.resumeAttackMove.cursor,
+      },
+    };
+  }
+  return { ...order };
 }
 
 function updateProduction(world: WorldState) {
+  for (const playerId of [1, 2] as PlayerId[]) {
+    const player = world.players[playerId];
+    if (player.buildingQueue.length === 0) continue;
+    const item = player.buildingQueue[0];
+    advanceQueueItem(item, player.powerEfficiency);
+    if (item.remainingTicks > 0) continue;
+    player.buildingQueue.shift();
+    const id = item.id as DefinitionId;
+    player.pendingPlacements[id] = (player.pendingPlacements[id] ?? 0) + 1;
+    pushEvent(world, "buildingReady", "OK", undefined, undefined, undefined, definitions[id].label);
+  }
+
   for (const entity of sortedEntities(world)) {
     if (entity.queue.length === 0) continue;
     const player = world.players[entity.playerId as PlayerId];
     const efficiency = entity.kind === "construction" ? 1000 : player.powerEfficiency;
     const item = entity.queue[0];
-    item.progressMilli += efficiency;
-    while (item.progressMilli >= 1000 && item.remainingTicks > 0) {
-      item.remainingTicks -= 1;
-      item.progressMilli -= 1000;
-    }
+    advanceQueueItem(item, efficiency);
     if (item.remainingTicks > 0) continue;
     entity.queue.shift();
     if (item.kind === "building") {
@@ -594,6 +1708,14 @@ function updateProduction(world: WorldState) {
   }
 }
 
+function advanceQueueItem(item: { remainingTicks: number; progressMilli: number }, efficiency: number) {
+  item.progressMilli += efficiency;
+  while (item.progressMilli >= 1000 && item.remainingTicks > 0) {
+    item.remainingTicks -= 1;
+    item.progressMilli -= 1000;
+  }
+}
+
 function updateCombat(world: WorldState) {
   const damage = new Map<EntityId, number>();
   for (const entity of sortedEntities(world)) {
@@ -607,15 +1729,22 @@ function updateCombat(world: WorldState) {
     target ??= nearestEnemy(world, entity, weapon.range);
     if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) continue;
     if (distance(entity, target) > weapon.range) {
-      if (entity.kind === "unit") entity.order = makeMoveOrder(world, entity, { x: target.x, z: target.z }, "attackMove");
+      if (entity.kind === "unit") {
+        if (entity.order.kind === "attack" && entity.order.resumeAttackMove) continue;
+        stopMovement(entity);
+        entity.order = makeMoveOrder(world, entity, { x: target.x, z: target.z }, "attackMove");
+      }
       continue;
     }
+    updateEntityFacing(world, entity, target);
+    if (!isWeaponAimedAt(entity, target)) continue;
     const targetDef = target.defId === "silt_vein" ? undefined : definitions[target.defId];
     const multiplier = targetDef ? weapon.multipliers[targetDef.armor] : 1;
     const value = Math.floor(weapon.damage * multiplier);
     damage.set(target.id, (damage.get(target.id) ?? 0) + value);
     pushEvent(world, "weaponFire", "OK", entity.id, target.id, value, def.weaponId);
-    entity.cooldown = weapon.cooldownTicks;
+    const efficiency = entity.kind === "building" ? world.players[entity.playerId as PlayerId].powerEfficiency : 1000;
+    entity.cooldown = Math.ceil((weapon.cooldownTicks * 1000) / Math.max(1, efficiency));
   }
   for (const [id, value] of [...damage.entries()].sort((a, b) => a[0] - b[0])) {
     const target = world.entities.get(id);
@@ -624,6 +1753,22 @@ function updateCombat(world: WorldState) {
       pushEvent(world, "damage", "OK", undefined, id, value);
     }
   }
+}
+
+function isWeaponAimedAt(entity: Entity, target: Entity) {
+  if (entity.kind !== "unit") return true;
+  const desired = headingBetween(entity, target);
+  const current = hasIndependentTurret(entity) ? entity.turretHeading ?? entity.bodyHeading ?? desired : entity.bodyHeading ?? desired;
+  return Math.abs(normalizeAngle(desired - current)) <= aimTolerance(entity);
+}
+
+function aimTolerance(entity: Entity) {
+  if (hasIndependentTurret(entity)) return 0.2;
+  if (entity.defId === "bulwark_car") return 0.18;
+  if (entity.defId === "line_skiff") return 0.52;
+  if (entity.defId === "vector_team") return 0.58;
+  if (entity.defId === "anchor_squad") return 0.5;
+  return 0.45;
 }
 
 function commitDeaths(world: WorldState) {
@@ -660,8 +1805,14 @@ function runAi(world: WorldState) {
   const core = entities.find((entity) => entity.defId === "core_hub");
   const barracks = entities.find((entity) => entity.defId === "barracks_pod");
   const dock = entities.find((entity) => entity.defId === "assembly_dock");
+  const spire = entities.find((entity) => entity.defId === "watch_spire");
+  const tech = entities.find((entity) => entity.defId === "tech_foundry");
   const harvesters = entities.filter((entity) => entity.defId === "silt_harvester");
   const resource = nearestResource(world, world.map.starts[2]);
+
+  if (core) {
+    aiPlaceReadyBuildings(world, playerId, core);
+  }
 
   for (const harvester of harvesters) {
     if (resource && harvester.order.kind === "idle") {
@@ -669,28 +1820,56 @@ function runAi(world: WorldState) {
       logAiDecision(world, playerId, "idle_harvester", "assign_gather", player.resources, units);
     }
   }
-  if (core && !hasBuilding(world, playerId, "power_array") && player.resources >= definitions.power_array.cost) {
-    placeBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 5 });
+  if (core && !hasOrPlansBuilding(world, playerId, "power_array") && player.resources >= definitions.power_array.cost) {
+    aiPlanBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 5 });
     logAiDecision(world, playerId, "missing_power", "place_power_array", player.resources, units);
   }
-  if (core && !barracks && player.resources >= definitions.barracks_pod.cost) {
-    placeBuilding(world, playerId, "barracks_pod", { x: core.x - 5, z: core.z - 7 });
+  if (core && !barracks && !hasOrPlansBuilding(world, playerId, "barracks_pod") && player.resources >= definitions.barracks_pod.cost) {
+    aiPlanBuilding(world, playerId, "barracks_pod", { x: core.x - 5, z: core.z - 7 });
     logAiDecision(world, playerId, "missing_infantry_producer", "place_barracks_pod", player.resources, units);
   }
-  if (core && barracks && !dock && player.resources >= definitions.assembly_dock.cost) {
-    placeBuilding(world, playerId, "assembly_dock", { x: core.x - 9, z: core.z - 3 });
+  if (core && barracks && !dock && !hasOrPlansBuilding(world, playerId, "assembly_dock") && player.resources >= definitions.assembly_dock.cost) {
+    aiPlanBuilding(world, playerId, "assembly_dock", { x: core.x - 9, z: core.z - 3 });
     logAiDecision(world, playerId, "missing_vehicle_producer", "place_assembly_dock", player.resources, units);
   }
-  if (barracks && player.resources >= definitions.anchor_squad.cost && barracks.queue.length < 2) {
-    enqueueProduction(world, playerId, barracks.id, "anchor_squad");
-    logAiDecision(world, playerId, "barracks_queue_open", "produce_anchor_squad", player.resources, units);
+  if (core && dock && !spire && !hasOrPlansBuilding(world, playerId, "watch_spire") && player.resources >= definitions.watch_spire.cost) {
+    aiPlanBuilding(world, playerId, "watch_spire", { x: core.x - 11, z: core.z + 4 });
+    logAiDecision(world, playerId, "missing_command_radar", "place_watch_spire", player.resources, units);
   }
-  if (dock && player.resources >= definitions.line_skiff.cost && dock.queue.length < 2) {
-    const unitId = units.length > 8 ? "silt_harvester" : "line_skiff";
-    enqueueProduction(world, playerId, dock.id, unitId);
-    logAiDecision(world, playerId, "dock_queue_open", `produce_${unitId}`, player.resources, units);
+  if (core && dock && spire && !tech && !hasOrPlansBuilding(world, playerId, "tech_foundry") && player.resources >= definitions.tech_foundry.cost) {
+    aiPlanBuilding(world, playerId, "tech_foundry", { x: core.x - 12, z: core.z - 8 });
+    logAiDecision(world, playerId, "missing_tech_foundry", "place_tech_foundry", player.resources, units);
   }
-  if (units.length >= 7 || world.tick > 8 * 60 * TICKS_PER_SECOND) {
+  if (tech && !player.upgrades.reinforced_permit && !dock?.queue.some((item) => item.id === "reinforced_permit") && dock && player.resources >= 900) {
+    enqueueUpgrade(world, playerId, dock.id);
+    logAiDecision(world, playerId, "tech_ready", "research_reinforced_permit", player.resources, units);
+  }
+  if (barracks && barracks.queue.length < 2) {
+    const unitId = units.length % 3 === 0 ? "anchor_squad" : "vector_team";
+    if (player.resources >= definitions[unitId].cost) {
+      enqueueProduction(world, playerId, barracks.id, unitId);
+      logAiDecision(world, playerId, "barracks_queue_open", `produce_${unitId}`, player.resources, units);
+    }
+  }
+  if (dock && dock.queue.length < 2) {
+    const unitId =
+      harvesters.length < 2 && player.resources >= definitions.silt_harvester.cost
+        ? "silt_harvester"
+        : player.upgrades.reinforced_permit && player.resources >= definitions.bulwark_car.cost
+          ? "bulwark_car"
+          : units.length > 5
+            ? "mantle_tank"
+            : "line_skiff";
+    if (player.resources >= definitions[unitId].cost) {
+      enqueueProduction(world, playerId, dock.id, unitId);
+      logAiDecision(world, playerId, "dock_queue_open", `produce_${unitId}`, player.resources, units);
+    }
+  }
+  if (player.powerDemand > player.powerSupply && core && player.resources >= definitions.power_array.cost && !player.buildingQueue.some((item) => item.id === "power_array")) {
+    aiPlanBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 9 });
+    logAiDecision(world, playerId, "low_power", "place_power_array", player.resources, units);
+  }
+  if (units.length >= 8 || world.tick > 7 * 60 * TICKS_PER_SECOND) {
     const target = world.map.starts[1];
     let ordered = 0;
     for (const unit of units) {
@@ -700,6 +1879,44 @@ function runAi(world: WorldState) {
       }
     }
     if (ordered > 0) logAiDecision(world, playerId, "attack_threshold_met", `attack_wave_${ordered}`, player.resources, units);
+  }
+}
+
+function aiPlaceReadyBuildings(world: WorldState, playerId: PlayerId, core: Entity) {
+  const placements: Partial<Record<DefinitionId, Vec2>> = {
+    power_array: { x: core.x - 7, z: core.z + 5 },
+    barracks_pod: { x: core.x - 5, z: core.z - 7 },
+    assembly_dock: { x: core.x - 9, z: core.z - 3 },
+    watch_spire: { x: core.x - 11, z: core.z + 4 },
+    tech_foundry: { x: core.x - 12, z: core.z - 8 },
+    rectifier: { x: core.x - 6, z: core.z },
+    relay_pylon: { x: core.x - 9, z: core.z + 9 },
+    cutoff_tower: { x: core.x - 12, z: core.z + 2 },
+  };
+  const player = world.players[playerId];
+  for (const [id, count] of Object.entries(player.pendingPlacements).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!count || count <= 0) continue;
+    const point = placements[id as DefinitionId];
+    if (point) placeBuilding(world, playerId, id as DefinitionId, point);
+  }
+}
+
+function hasOrPlansBuilding(world: WorldState, playerId: PlayerId, defId: DefinitionId) {
+  const player = world.players[playerId];
+  return (
+    hasBuilding(world, playerId, defId) ||
+    player.buildingQueue.some((item) => item.id === defId) ||
+    (player.pendingPlacements[defId] ?? 0) > 0
+  );
+}
+
+function aiPlanBuilding(world: WorldState, playerId: PlayerId, buildingId: DefinitionId, at: Vec2) {
+  const player = world.players[playerId];
+  if ((player.pendingPlacements[buildingId] ?? 0) <= 0) {
+    enqueueBuilding(world, playerId, buildingId);
+  }
+  if ((player.pendingPlacements[buildingId] ?? 0) > 0) {
+    placeBuilding(world, playerId, buildingId, at);
   }
 }
 
@@ -717,10 +1934,12 @@ function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot
   for (const entity of own) {
     const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
     const vision = def?.vision ?? 0;
-    for (let z = entity.z - vision; z <= entity.z + vision; z += 1) {
-      for (let x = entity.x - vision; x <= entity.x + vision; x += 1) {
+    const centerX = cellCoord(entity.x);
+    const centerZ = cellCoord(entity.z);
+    for (let z = centerZ - vision; z <= centerZ + vision; z += 1) {
+      for (let x = centerX - vision; x <= centerX + vision; x += 1) {
         if (x < 0 || z < 0 || x >= MAP_SIZE || z >= MAP_SIZE) continue;
-        if (Math.hypot(entity.x - x, entity.z - z) <= vision) {
+        if (Math.hypot(centerX - x, centerZ - z) <= vision) {
           visibleCells[cellIndex(world.map, x, z)] = 1;
           world.explored[playerId][cellIndex(world.map, x, z)] = 1;
         }
@@ -728,8 +1947,8 @@ function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot
     }
   }
   const entities = [...world.entities.values()]
-    .filter((entity) => entity.playerId === playerId || entity.kind === "resource" || visibleCells[cellIndex(world.map, entity.x, entity.z)])
-    .map((entity) => ({ ...entity, queue: entity.queue.map((item) => ({ ...item })), order: { ...entity.order } }) as Entity);
+    .filter((entity) => entity.playerId === playerId || entity.kind === "resource" || visibleCells[cellIndex(world.map, cellCoord(entity.x), cellCoord(entity.z))])
+    .map(cloneSnapshotEntity);
   const player = world.players[playerId];
   return {
     tick: world.tick,
@@ -739,6 +1958,8 @@ function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot
     powerDemand: player.powerDemand,
     powerEfficiency: player.powerEfficiency,
     upgrades: { ...player.upgrades },
+    buildingQueue: player.buildingQueue.map((item) => ({ ...item })),
+    pendingPlacements: { ...player.pendingPlacements },
     result: world.result,
     visibleCells,
     exploredCells: world.explored[playerId].slice(),
@@ -837,6 +2058,11 @@ function createDiagnostics(): DiagnosticsSnapshot {
     pathCacheSize: 0,
     pathFailures: 0,
     maxPathLength: 0,
+    trafficMaxBlockedTicks: 0,
+    trafficDetourSegments: 0,
+    trafficYieldRequests: 0,
+    trafficBlockedUnits: 0,
+    trafficMaxBlockedUnits: 0,
     commandsAccepted: 0,
     commandsExecuted: 0,
     longestStepMs: 0,
@@ -867,6 +2093,7 @@ function makeDiagnosticsSnapshot(world: WorldState): DiagnosticsSnapshot {
   const diagnostics = diagnosticsFor(world);
   const entities = [...world.entities.values()];
   const pathCache = pathCacheFor(world);
+  const trafficBlockedUnits = countTrafficBlockedUnits(entities);
   return {
     ...diagnostics,
     pathCacheSize: pathCache.size,
@@ -874,8 +2101,20 @@ function makeDiagnosticsSnapshot(world: WorldState): DiagnosticsSnapshot {
     unitCount: entities.filter((entity) => entity.kind === "unit").length,
     buildingCount: entities.filter((entity) => entity.kind === "building" || entity.kind === "construction").length,
     resourceNodeCount: entities.filter((entity) => entity.kind === "resource" && (entity.resources ?? 0) > 0).length,
+    trafficBlockedUnits,
+    trafficMaxBlockedUnits: Math.max(diagnostics.trafficMaxBlockedUnits, trafficBlockedUnits),
     aiDecisions: diagnostics.aiDecisions.map((decision) => ({ ...decision })),
   };
+}
+
+function recordTrafficBlockedUnits(world: WorldState) {
+  const diagnostics = diagnosticsFor(world);
+  diagnostics.trafficBlockedUnits = countTrafficBlockedUnits([...world.entities.values()]);
+  diagnostics.trafficMaxBlockedUnits = Math.max(diagnostics.trafficMaxBlockedUnits, diagnostics.trafficBlockedUnits);
+}
+
+function countTrafficBlockedUnits(entities: Entity[]) {
+  return entities.filter((entity) => entity.kind === "unit" && (entity.navigation?.blockedTicks ?? 0) > 0).length;
 }
 
 function logAiDecision(world: WorldState, playerId: PlayerId, reason: string, action: string, resourceBalance: number, units: Entity[]) {

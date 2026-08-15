@@ -9,10 +9,14 @@ export type DefinitionId =
   | "power_array"
   | "barracks_pod"
   | "assembly_dock"
+  | "watch_spire"
+  | "tech_foundry"
   | "relay_pylon"
   | "cutoff_tower"
+  | "vector_team"
   | "anchor_squad"
   | "line_skiff"
+  | "mantle_tank"
   | "bulwark_car"
   | "silt_harvester";
 
@@ -24,7 +28,9 @@ export type CommandKind =
   | "attackEntity"
   | "stop"
   | "gather"
+  | "enqueueBuilding"
   | "placeBuilding"
+  | "cancelBuilding"
   | "cancelConstruction"
   | "enqueueProduction"
   | "cancelProduction"
@@ -53,7 +59,9 @@ export type Command =
   | { kind: "attackEntity"; entityIds: EntityId[]; targetId: EntityId }
   | { kind: "stop"; entityIds: EntityId[] }
   | { kind: "gather"; entityIds: EntityId[]; targetId: EntityId }
+  | { kind: "enqueueBuilding"; playerId: PlayerId; buildingId: DefinitionId }
   | { kind: "placeBuilding"; playerId: PlayerId; buildingId: DefinitionId; at: Vec2 }
+  | { kind: "cancelBuilding"; playerId: PlayerId; buildingId?: DefinitionId; queueIndex?: number }
   | { kind: "cancelConstruction"; siteId: EntityId }
   | { kind: "enqueueProduction"; producerId: EntityId; unitId: DefinitionId }
   | { kind: "cancelProduction"; producerId: EntityId; queueIndex?: number }
@@ -108,10 +116,18 @@ export type QueueItem = {
 
 export type EntityOrder =
   | { kind: "idle" }
-  | { kind: "move"; target: Vec2; path: Vec2[]; cursor: number }
-  | { kind: "attackMove"; target: Vec2; path: Vec2[]; cursor: number }
-  | { kind: "attack"; targetId: EntityId }
+  | { kind: "move"; target: Vec2; path: Vec2[]; cursor: number; paceTicksPerCell?: number }
+  | { kind: "attackMove"; target: Vec2; path: Vec2[]; cursor: number; paceTicksPerCell?: number }
+  | { kind: "attack"; targetId: EntityId; resumeAttackMove?: { target: Vec2; path: Vec2[]; cursor: number; paceTicksPerCell?: number } }
   | { kind: "gather"; targetId: EntityId; phase: "to_node" | "harvesting" | "to_refinery" | "unloading"; timer: number };
+
+export type MovementState = {
+  mode: "path" | "detour";
+  from: Vec2;
+  to: Vec2;
+  progressMilli: number;
+  durationTicks: number;
+};
 
 export type Entity = {
   id: EntityId;
@@ -126,6 +142,16 @@ export type Entity = {
   resources?: number;
   cooldown?: number;
   moveTimer?: number;
+  movement?: MovementState;
+  navigation?: {
+    blockedTicks: number;
+    detourCooldownTicks: number;
+    blockedBy?: EntityId;
+    blockedReason?: "reservation";
+    yieldUntilTick?: number;
+  };
+  bodyHeading?: number;
+  turretHeading?: number;
   order: EntityOrder;
   queue: QueueItem[];
   rally?: Vec2;
@@ -140,6 +166,8 @@ export type PlayerState = {
   powerEfficiency: number;
   sequence: number;
   upgrades: Record<string, boolean>;
+  buildingQueue: QueueItem[];
+  pendingPlacements: Partial<Record<DefinitionId, number>>;
 };
 
 export type MatchResult = "running" | "player1" | "player2" | "draw";
@@ -175,6 +203,11 @@ export type DiagnosticsSnapshot = {
   pathCacheSize: number;
   pathFailures: number;
   maxPathLength: number;
+  trafficMaxBlockedTicks: number;
+  trafficDetourSegments: number;
+  trafficYieldRequests: number;
+  trafficBlockedUnits: number;
+  trafficMaxBlockedUnits: number;
   commandsAccepted: number;
   commandsExecuted: number;
   longestStepMs: number;
@@ -233,6 +266,8 @@ export type PlayerViewSnapshot = {
   powerDemand: number;
   powerEfficiency: number;
   upgrades: Record<string, boolean>;
+  buildingQueue?: QueueItem[];
+  pendingPlacements?: Partial<Record<DefinitionId, number>>;
   result: MatchResult;
   visibleCells: Uint8Array;
   exploredCells: Uint8Array;

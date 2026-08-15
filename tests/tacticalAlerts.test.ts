@@ -73,6 +73,39 @@ describe("tactical alert projection", () => {
     });
     expect(tacticalResponseHint(alert)).toContain("定位受击建筑");
   });
+
+  it("turns recent enemy attack-wave decisions into a base-defense warning", () => {
+    const snapshot = makeSnapshot(
+      [
+        makeEntity(1, 1, "core_hub", "building", 12, 24),
+        makeEntity(3, 2, "line_skiff", "unit", 75, 72),
+      ],
+      {
+        tick: 120,
+        diagnostics: makeDiagnostics([
+          {
+            tick: 100,
+            playerId: 2,
+            reason: "attack_threshold_met",
+            action: "attack_wave_7",
+            resourceBalance: 560,
+            knownArmyValue: 2200,
+          },
+        ]),
+      },
+    );
+
+    const alert = deriveTacticalAlerts(snapshot)[0];
+
+    expect(alert).toMatchObject({
+      kind: "enemyWave",
+      label: "敌袭集结 · 7队",
+      targetId: 1,
+      x: 12,
+      z: 24,
+    });
+    expect(tacticalResponseHint(alert)).toContain("集结防守单位");
+  });
 });
 
 function event(tick: number, ordinal: number, kind: string, resultCode: SimEvent["resultCode"], sourceId?: number, targetId?: number): SimEvent {
@@ -108,23 +141,32 @@ function makeSnapshot(entities: Entity[], overrides: Partial<PlayerViewSnapshot>
     exploredCells: new Uint8Array(),
     entities,
     recentEvents: [],
-    diagnostics: {
-      entityCount: entities.length,
-      unitCount: entities.filter((entity) => entity.kind === "unit").length,
-      buildingCount: entities.filter((entity) => entity.kind === "building").length,
-      resourceNodeCount: 0,
-      pathRequests: 0,
-      pathSearches: 0,
-      pathCacheHits: 0,
-      pathCacheSize: 0,
-      pathFailures: 0,
-      maxPathLength: 0,
-      commandsAccepted: 0,
-      commandsExecuted: 0,
-      longestStepMs: 0,
-      lastStepMs: 0,
-      aiDecisions: [],
-    },
+    diagnostics: makeDiagnostics(),
     ...overrides,
+  };
+}
+
+function makeDiagnostics(aiDecisions: PlayerViewSnapshot["diagnostics"]["aiDecisions"] = []): PlayerViewSnapshot["diagnostics"] {
+  return {
+    entityCount: 0,
+    unitCount: 0,
+    buildingCount: 0,
+    resourceNodeCount: 0,
+    pathRequests: 0,
+    pathSearches: 0,
+    pathCacheHits: 0,
+    pathCacheSize: 0,
+    pathFailures: 0,
+    maxPathLength: 0,
+    trafficMaxBlockedTicks: 0,
+    trafficDetourSegments: 0,
+    trafficYieldRequests: 0,
+    trafficBlockedUnits: 0,
+    trafficMaxBlockedUnits: 0,
+    commandsAccepted: 0,
+    commandsExecuted: 0,
+    longestStepMs: 0,
+    lastStepMs: 0,
+    aiDecisions,
   };
 }

@@ -19,7 +19,10 @@ describe("runtime GLB manifest", () => {
       "relay_pylon",
       "cutoff_tower",
     ]);
-    expect(buildingAssets.filter((asset) => asset.availability === "missing-source")).toHaveLength(0);
+    expect(buildingAssets.filter((asset) => asset.availability === "missing-source").map((asset) => asset.definitionId)).toEqual([
+      "watch_spire",
+      "tech_foundry",
+    ]);
 
     const coreHub = prototypeRuntimeGlbManifest.assets.find((asset) => asset.definitionId === "core_hub");
     expect(coreHub).toMatchObject({
@@ -88,7 +91,10 @@ describe("runtime GLB manifest", () => {
       "line_skiff",
       "bulwark_car",
     ]);
-    expect(unitAssets.filter((asset) => asset.availability === "missing-source")).toHaveLength(0);
+    expect(unitAssets.filter((asset) => asset.availability === "missing-source").map((asset) => asset.definitionId)).toEqual([
+      "vector_team",
+      "mantle_tank",
+    ]);
 
     for (const id of unitVisualSpecOrder) {
       const spec = unitVisualSpecs[id];
@@ -105,6 +111,11 @@ describe("runtime GLB manifest", () => {
         yOffset: 0,
         receiveShadow: true,
       });
+      expect(spec.forwardAxis).toBe("-Z");
+      expect(spec.motionReadCues.length).toBeGreaterThanOrEqual(3);
+      if (id === "vector_team" || id === "anchor_squad") {
+        expect(spec.motionReadCues.join("|")).toContain("步态");
+      }
       expect(item?.url === null || /\.glb($|\?)/.test(item?.url ?? "")).toBe(true);
     }
   });

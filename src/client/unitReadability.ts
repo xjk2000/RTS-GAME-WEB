@@ -1,7 +1,7 @@
 import { definitions, weapons } from "../simulation/content";
 import type { DefinitionId, Entity, EntityId, PlayerViewSnapshot, Vec2 } from "../simulation/types";
 
-type UnitDefinitionId = Extract<DefinitionId, "anchor_squad" | "line_skiff" | "bulwark_car" | "silt_harvester">;
+type UnitDefinitionId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "silt_harvester">;
 
 export type UnitRiskLevel = "stable" | "damaged" | "critical";
 
@@ -12,6 +12,8 @@ export type UnitReadabilityProfile = {
   armor: string;
   range: string;
   speed: string;
+  formationPace?: string;
+  navigation?: string;
   task: string;
   tags: string[];
   riskLevel: UnitRiskLevel;
@@ -22,6 +24,11 @@ export type UnitReadabilityProfile = {
 };
 
 const unitRoleCatalog: Record<UnitDefinitionId, { role: string; speed: string; tags: string[] }> = {
+  vector_team: {
+    role: "基础步兵",
+    speed: "中速",
+    tags: ["人员", "占线", "反人员"],
+  },
   anchor_squad: {
     role: "反重型人员",
     speed: "低速",
@@ -31,6 +38,11 @@ const unitRoleCatalog: Record<UnitDefinitionId, { role: string; speed: string; t
     role: "高速侦察压制",
     speed: "高速",
     tags: ["侦察", "反人员", "骚扰"],
+  },
+  mantle_tank: {
+    role: "主战装甲",
+    speed: "中速",
+    tags: ["重型", "主战", "正面交火"],
   },
   bulwark_car: {
     role: "重装拆防",
@@ -58,6 +70,8 @@ export function deriveUnitReadability(snapshot: PlayerViewSnapshot, entity: Enti
   const target = commandTargetForUnit(snapshot, entity);
   const hpRatio = Math.max(0, Math.min(1, entity.hp / Math.max(1, def.hp)));
   const riskLevel = unitRiskLevel(hpRatio);
+  const paceTicks = formationPaceTicks(entity);
+  const navigation = navigationText(snapshot, entity);
 
   return {
     entityId: entity.id,
@@ -66,8 +80,10 @@ export function deriveUnitReadability(snapshot: PlayerViewSnapshot, entity: Enti
     armor: armorText(def.armor),
     range: def.weaponId ? String(weapons[def.weaponId].range) : "无武器",
     speed: role.speed,
+    formationPace: paceTicks ? formationPaceText(entity.defId, paceTicks) : undefined,
+    navigation,
     task: orderText(snapshot, entity),
-    tags: role.tags,
+    tags: [...(navigation ? [navigation] : []), ...(paceTicks ? ["编队配速"] : []), ...role.tags],
     riskLevel,
     riskLabel: riskText(riskLevel),
     hpRatio,
@@ -100,8 +116,31 @@ function orderText(snapshot: PlayerViewSnapshot, entity: Entity) {
   return "卸载中";
 }
 
+function formationPaceTicks(entity: Entity) {
+  const order = entity.order;
+  if (order.kind !== "move" && order.kind !== "attackMove") return undefined;
+  return order.paceTicksPerCell;
+}
+
+function formationPaceText(defId: UnitDefinitionId, paceTicks: number) {
+  const ownTicks = definitions[defId].speedTicksPerCell ?? paceTicks;
+  if (paceTicks > ownTicks) return "跟随最慢单位";
+  return "保持队形间距";
+}
+
+function navigationText(snapshot: PlayerViewSnapshot, entity: Entity) {
+  if (entity.movement?.mode === "detour") return "临时绕行";
+  const blockedTicks = entity.navigation?.blockedTicks ?? 0;
+  if (blockedTicks <= 0) return undefined;
+  if (entity.navigation?.blockedReason === "reservation") return "等待通行权";
+  const blocker = entity.navigation?.blockedBy ? snapshot.entities.find((item) => item.id === entity.navigation?.blockedBy) : undefined;
+  if (blocker?.playerId === entity.playerId) return "等待友军让路";
+  if (entity.order.kind === "move" || entity.order.kind === "attackMove") return "等待通行权";
+  return "路径受阻";
+}
+
 function isUnitDefinitionId(defId: Entity["defId"]): defId is UnitDefinitionId {
-  return defId === "anchor_squad" || defId === "line_skiff" || defId === "bulwark_car" || defId === "silt_harvester";
+  return defId === "vector_team" || defId === "anchor_squad" || defId === "line_skiff" || defId === "mantle_tank" || defId === "bulwark_car" || defId === "silt_harvester";
 }
 
 function unitRiskLevel(hpRatio: number): UnitRiskLevel {
