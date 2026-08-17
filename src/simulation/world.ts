@@ -1,6 +1,6 @@
 import { definitions, validateContent, weapons } from "./content";
 import { hashWorld } from "./hash";
-import { cellIndex, inBounds, isBuildable, isPassable, makeDusklineMap, validateMap } from "./map";
+import { cellIndex, inBounds, isBuildable, isPassable, makeDusklineMap, randomDiagonalStartPair, validateMap } from "./map";
 import { findPathWithOptions, pathCellKey } from "./pathfinding";
 import {
   MAP_SIZE,
@@ -26,6 +26,12 @@ const RESOURCE_CAPACITY = 300;
 const HARVEST_TICKS = 14 * TICKS_PER_SECOND;
 const UNLOAD_TICKS = 4 * TICKS_PER_SECOND;
 const MOVING_BLOCKER_YIELD_TICKS = 8;
+const REPAIR_HP_PER_RESOURCE = 4;
+const REPAIR_CHUNK_RATIO = 0.25;
+const SELL_REFUND_RATIO = 0.5;
+const PRODUCER_SPEED_BONUS_PER_EXTRA_MILLI = 5;
+const AI_FIRST_PRESSURE_WAVE_TICK = 120 * TICKS_PER_SECOND;
+const AI_PRESSURE_WAVE_INTERVAL_TICKS = 120 * TICKS_PER_SECOND;
 const diagnosticsByWorld = new WeakMap<WorldState, DiagnosticsSnapshot>();
 const pathCacheByWorld = new WeakMap<WorldState, Map<string, Vec2[]>>();
 const footprintBlockCacheByWorld = new WeakMap<WorldState, Map<string, Set<string>>>();
@@ -35,6 +41,10 @@ const FORMATION_CORRIDOR_RESERVATION_STEPS = 5;
 const FORMATION_PACE_UNIT_LIMIT = 8;
 
 type TrafficReservations = Map<string, EntityId>;
+type SimulationOptions = {
+  randomizeStarts?: boolean;
+  startingBase?: "full" | "coreOnly";
+};
 
 export type SimulationHost = {
   world: WorldState;
@@ -44,9 +54,11 @@ export type SimulationHost = {
   exportReplay(): CommandReplay;
 };
 
-export function createSimulation(seed = 20260810): SimulationHost {
+export function createSimulation(seed = 20260810, options: SimulationOptions = {}): SimulationHost {
   validateContent();
-  const map = makeDusklineMap();
+  const randomizeStarts = options.randomizeStarts ?? false;
+  const startingBase = options.startingBase ?? "full";
+  const map = makeDusklineMap(randomizeStarts ? randomDiagonalStartPair(seed) : undefined);
   validateMap(map);
 
   const world: WorldState = {
@@ -75,12 +87,9 @@ export function createSimulation(seed = 20260810): SimulationHost {
   footprintBlockCacheByWorld.set(world, new Map());
   terrainFootprintBlockCacheByWorld.set(world, new Map());
 
-  seedPlayerBase(world, 1, map.starts[1]);
-  seedPlayerBase(world, 2, map.starts[2]);
-  addResource(world, 11, 30, 12000);
-  addResource(world, 30, 12, 14000);
-  addResource(world, 85, 65, 12000);
-  addResource(world, 65, 84, 14000);
+  seedPlayerBase(world, 1, map.starts[1], startingBase);
+  seedPlayerBase(world, 2, map.starts[2], startingBase);
+  addStartingResources(world);
   addResource(world, 48, 48, 20000);
   recalcPower(world);
   checkpoints.set(0, hashWorld(world));
@@ -139,6 +148,8 @@ export function createSimulation(seed = 20260810): SimulationHost {
         schemaVersion: 1,
         simulationVersion: "0.1.0",
         seed,
+        randomizeStarts,
+        startingBase,
         tickRate: TICKS_PER_SECOND,
         finalTick: world.tick,
         finalResult: world.result,
@@ -158,7 +169,7 @@ export function runCommandReplay(replay: CommandReplay) {
     throw new Error(`Replay tick rate mismatch: ${replay.tickRate}`);
   }
 
-  const sim = createSimulation(replay.seed);
+  const sim = createSimulation(replay.seed, { randomizeStarts: replay.randomizeStarts ?? false, startingBase: replay.startingBase ?? "full" });
   const initialCheckpoint = replay.checkpoints.find((checkpoint) => checkpoint.tick === 0);
   if (initialCheckpoint) {
     const initialHash = hashWorld(sim.world);
@@ -204,8 +215,9 @@ function createPlayer(id: PlayerId): PlayerState {
   };
 }
 
-function seedPlayerBase(world: WorldState, playerId: PlayerId, start: Vec2) {
+function seedPlayerBase(world: WorldState, playerId: PlayerId, start: Vec2, startingBase: SimulationOptions["startingBase"]) {
   addEntity(world, "core_hub", "building", playerId, start.x, start.z, true);
+  if (startingBase === "coreOnly") return;
   addEntity(world, "rectifier", "building", playerId, start.x + (playerId === 1 ? 6 : -6), start.z, true);
   addEntity(world, "silt_harvester", "unit", playerId, start.x + (playerId === 1 ? 4 : -4), start.z + 4, true);
   addEntity(world, "vector_team", "unit", playerId, start.x + (playerId === 1 ? 1 : -1), start.z + (playerId === 1 ? 7 : -7), true);
@@ -217,6 +229,20 @@ function addResource(world: WorldState, x: number, z: number, resources: number)
   const entity = addEntity(world, "silt_vein", "resource", 0, x, z, true);
   entity.hp = 999999;
   entity.resources = resources;
+}
+
+function addStartingResources(world: WorldState) {
+  const nodes = [
+    { x: 11, z: 30, resources: 12000 },
+    { x: 30, z: 12, resources: 14000 },
+    { x: 85, z: 30, resources: 12000 },
+    { x: 65, z: 12, resources: 14000 },
+    { x: 11, z: 65, resources: 12000 },
+    { x: 30, z: 84, resources: 14000 },
+    { x: 85, z: 65, resources: 12000 },
+    { x: 65, z: 84, resources: 14000 },
+  ];
+  for (const node of nodes) addResource(world, node.x, node.z, node.resources);
 }
 
 function addEntity(
@@ -308,6 +334,16 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
   if (command.kind === "setRallyPoint") {
     const result = setRallyPoint(world, playerId, command.producerId, command.target);
     pushEvent(world, "setRallyPoint", result, command.producerId, undefined, undefined, "集结点");
+    return;
+  }
+  if (command.kind === "repairBuilding") {
+    const result = repairBuilding(world, playerId, command.targetId);
+    pushEvent(world, "repairBuilding", result, undefined, command.targetId, undefined, result === "OK" ? "修理建筑" : "无法修理");
+    return;
+  }
+  if (command.kind === "sellBuilding") {
+    const result = sellBuilding(world, playerId, command.targetId);
+    pushEvent(world, "sellBuilding", result, command.targetId, undefined, undefined, result === "OK" ? "出售建筑" : "无法出售");
     return;
   }
 
@@ -727,6 +763,9 @@ function placeBuilding(world: WorldState, playerId: PlayerId, buildingId: Defini
   player.pendingPlacements[buildingId] = Math.max(0, (player.pendingPlacements[buildingId] ?? 0) - 1);
   const building = addEntity(world, buildingId, "building", playerId, Math.round(at.x), Math.round(at.z), true);
   pushEvent(world, "buildingComplete", "OK", building.id, undefined, undefined, def.label);
+  if (building.defId === "rectifier") {
+    spawnRectifierHarvester(world, building);
+  }
   return "OK";
 }
 
@@ -821,6 +860,38 @@ function setRallyPoint(world: WorldState, playerId: PlayerId, producerId: Entity
   return "OK";
 }
 
+function repairBuilding(world: WorldState, playerId: PlayerId, targetId: EntityId): ResultCode {
+  const target = world.entities.get(targetId);
+  if (!target || target.playerId !== playerId || target.kind !== "building" || !target.completed || target.defId === "silt_vein") return "NOT_OWNED";
+  const def = definitions[target.defId];
+  const missingHp = def.hp - target.hp;
+  if (missingHp <= 0) return "INVALID_TARGET";
+  const player = world.players[playerId];
+  if (player.resources <= 0) return "INSUFFICIENT_RESOURCES";
+  const desiredRepair = Math.max(80, Math.ceil(def.hp * REPAIR_CHUNK_RATIO));
+  const affordableRepair = player.resources * REPAIR_HP_PER_RESOURCE;
+  const repairHp = Math.min(missingHp, desiredRepair, affordableRepair);
+  if (repairHp <= 0) return "INSUFFICIENT_RESOURCES";
+  const cost = Math.ceil(repairHp / REPAIR_HP_PER_RESOURCE);
+  player.resources -= cost;
+  target.hp = Math.min(def.hp, target.hp + repairHp);
+  pushEvent(world, "repairPulse", "OK", target.id, undefined, repairHp, def.label);
+  return "OK";
+}
+
+function sellBuilding(world: WorldState, playerId: PlayerId, targetId: EntityId): ResultCode {
+  const target = world.entities.get(targetId);
+  if (!target || target.playerId !== playerId || target.kind !== "building" || !target.completed || target.defId === "silt_vein") return "NOT_OWNED";
+  if (target.defId === "core_hub") return "INVALID_TARGET";
+  const def = definitions[target.defId];
+  const queueRefund = target.queue.reduce((sum, item, index) => sum + refundFor(item, index), 0);
+  const refund = Math.floor(def.cost * SELL_REFUND_RATIO) + queueRefund;
+  world.players[playerId].resources += refund;
+  world.entities.delete(target.id);
+  pushEvent(world, "sellRefund", "OK", target.id, undefined, refund, def.label);
+  return "OK";
+}
+
 function refundFor(item: { paidCost: number; remainingTicks: number; totalTicks: number; progressMilli: number }, queueIndex: number) {
   if (queueIndex > 0 || (item.remainingTicks === item.totalTicks && item.progressMilli === 0)) return item.paidCost;
   const workRemainingMilli = item.remainingTicks * 1000 - item.progressMilli;
@@ -886,6 +957,7 @@ function updateOrders(world: WorldState) {
   const occupied = dynamicUnitCells(world);
   const reserved: TrafficReservations = new Map();
   for (const entity of trafficSortedUnits(world)) {
+    if (!world.entities.has(entity.id)) continue;
     if (!entity.completed || entity.kind !== "unit") continue;
     if (entity.cooldown && entity.cooldown > 0) entity.cooldown -= 1;
     tickNavigationState(entity);
@@ -951,7 +1023,7 @@ function followPath(world: WorldState, entity: Entity, staticBlocked: Set<string
     entity.order = makeMoveOrder(world, entity, entity.order.target, entity.order.kind, undefined, staticBlocked, entity.order.paceTicksPerCell);
     return;
   }
-  if (!reserveMoveCell(entity, next, occupied, reserved)) {
+  if (!reserveMoveCell(world, entity, next, occupied, reserved)) {
     handleBlockedPath(world, entity, next, entity.order.target, staticBlocked, occupied, reserved);
     return;
   }
@@ -1132,7 +1204,7 @@ function stepTowardOnPath(
   const def = definitions[entity.defId as DefinitionId];
   const next = path[0];
   if (!next) return;
-  if (!reserveMoveCell(entity, next, occupied, reserved)) {
+  if (!reserveMoveCell(world, entity, next, occupied, reserved)) {
     handleBlockedPath(world, entity, next, target, staticBlocked, occupied, reserved);
     return;
   }
@@ -1157,8 +1229,9 @@ function dynamicBlockersExcept(entity: Entity, occupied: Set<string>) {
   return blocked;
 }
 
-function reserveMoveCell(entity: Entity, next: Vec2, occupied: Set<string>, reserved: TrafficReservations) {
+function reserveMoveCell(world: WorldState, entity: Entity, next: Vec2, occupied: Set<string>, reserved: TrafficReservations) {
   const ownCells = occupiedCellKeys(entity);
+  crushEnemyPersonnelInFootprint(world, entity, next, occupied);
   const nextCells = footprintCellKeys(next, entityFootprint(entity));
   if (nextCells.some((key) => reserved.has(key))) return false;
   if (nextCells.some((key) => occupied.has(key) && !ownCells.has(key))) return false;
@@ -1167,6 +1240,26 @@ function reserveMoveCell(entity: Entity, next: Vec2, occupied: Set<string>, rese
   for (const key of nextCells) reserved.set(key, entity.id);
   for (const key of reservationKeys) reserved.set(key, entity.id);
   return true;
+}
+
+function crushEnemyPersonnelInFootprint(world: WorldState, crusher: Entity, next: Vec2, occupied: Set<string>) {
+  if (!canCrushPersonnel(crusher)) return;
+  const nextCells = new Set(footprintCellKeys(next, entityFootprint(crusher)));
+  const targets = sortedEntities(world).filter((candidate) => {
+    if (candidate.playerId === 0 || candidate.playerId === crusher.playerId || candidate.kind !== "unit" || !candidate.completed) return false;
+    if (candidate.defId === "silt_vein" || definitions[candidate.defId].armor !== "personnel") return false;
+    return [...occupiedCellKeys(candidate)].some((cell) => nextCells.has(cell));
+  });
+  for (const target of targets) {
+    for (const cell of occupiedCellKeys(target)) occupied.delete(cell);
+    world.entities.delete(target.id);
+    pushEvent(world, "crush", "OK", crusher.id, target.id, definitions[target.defId as DefinitionId].hp, "碾压步兵");
+    pushEvent(world, "death", "OK", target.id, undefined, undefined, target.defId);
+  }
+}
+
+function canCrushPersonnel(entity: Entity) {
+  return entity.kind === "unit" && (entity.defId === "mantle_tank" || entity.defId === "bulwark_car");
 }
 
 function beginMovementSegment(entity: Entity, next: Vec2, baseTicks: number, occupied: Set<string>, mode: "path" | "detour") {
@@ -1686,8 +1779,9 @@ function updateProduction(world: WorldState) {
   for (const entity of sortedEntities(world)) {
     if (entity.queue.length === 0) continue;
     const player = world.players[entity.playerId as PlayerId];
-    const efficiency = entity.kind === "construction" ? 1000 : player.powerEfficiency;
     const item = entity.queue[0];
+    const baseEfficiency = entity.kind === "construction" ? 1000 : player.powerEfficiency;
+    const efficiency = item.kind === "unit" ? productionEfficiency(world, entity, baseEfficiency) : baseEfficiency;
     advanceQueueItem(item, efficiency);
     if (item.remainingTicks > 0) continue;
     entity.queue.shift();
@@ -1696,9 +1790,13 @@ function updateProduction(world: WorldState) {
       entity.completed = true;
       entity.hp = definitions[entity.defId as DefinitionId].hp;
       pushEvent(world, "buildingComplete", "OK", entity.id, undefined, undefined, definitions[entity.defId as DefinitionId].label);
+      if (entity.defId === "rectifier") {
+        spawnRectifierHarvester(world, entity);
+      }
     } else if (item.kind === "unit") {
       const rally = entity.rally ?? { x: entity.x + 3, z: entity.z };
-      const unit = addEntity(world, item.id as DefinitionId, "unit", entity.playerId as PlayerId, entity.x + 2, entity.z + 1, true);
+      const spawn = productionSpawnPoint(world, entity, item.id as DefinitionId, rally);
+      const unit = addEntity(world, item.id as DefinitionId, "unit", entity.playerId as PlayerId, spawn.x, spawn.z, true);
       unit.order = makeMoveOrder(world, unit, rally, "move");
       pushEvent(world, "unitReady", "OK", unit.id, undefined, undefined, definitions[item.id as DefinitionId].label);
     } else if (item.kind === "upgrade") {
@@ -1714,6 +1812,62 @@ function advanceQueueItem(item: { remainingTicks: number; progressMilli: number 
     item.remainingTicks -= 1;
     item.progressMilli -= 1000;
   }
+}
+
+function productionEfficiency(world: WorldState, producer: Entity, baseEfficiency: number) {
+  const count = sameProducerCount(world, producer);
+  const bonusMilli = Math.max(0, count - 1) * PRODUCER_SPEED_BONUS_PER_EXTRA_MILLI;
+  return Math.floor((baseEfficiency * (1000 + bonusMilli)) / 1000);
+}
+
+function sameProducerCount(world: WorldState, producer: Entity) {
+  if (producer.defId !== "barracks_pod" && producer.defId !== "assembly_dock") return 1;
+  return sortedEntities(world).filter((entity) => entity.playerId === producer.playerId && entity.defId === producer.defId && entity.completed).length;
+}
+
+function productionSpawnPoint(world: WorldState, producer: Entity, unitId: DefinitionId, rally: Vec2) {
+  const unitFootprint = unitFootprintForDefinition(unitId);
+  const staticBlocked = staticBlockedCells(world);
+  const occupied = dynamicUnitCells(world);
+  const candidates: Vec2[] = [];
+  const maxRadius = Math.max(6, entityFootprint(producer) + unitFootprint + 3);
+
+  for (let radius = 1; radius <= maxRadius; radius += 1) {
+    for (let dz = -radius; dz <= radius; dz += 1) {
+      for (let dx = -radius; dx <= radius; dx += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
+        const candidate = { x: cellCoord(producer.x + dx), z: cellCoord(producer.z + dz) };
+        if (!productionFootprintOpen(world, candidate, unitFootprint, staticBlocked, occupied)) continue;
+        candidates.push(candidate);
+      }
+    }
+    if (candidates.length > 0) break;
+  }
+
+  candidates.sort((a, b) => distance(a, rally) - distance(b, rally) || distance(a, producer) - distance(b, producer) || a.x - b.x || a.z - b.z);
+  return candidates[0] ?? { x: cellCoord(producer.x + Math.ceil(entityFootprint(producer) / 2) + 1), z: cellCoord(producer.z) };
+}
+
+function spawnRectifierHarvester(world: WorldState, rectifier: Entity) {
+  const resource = nearestResource(world, rectifier);
+  const spawn = productionSpawnPoint(world, rectifier, "silt_harvester", resource ?? rectifier.rally ?? rectifier);
+  const harvester = addEntity(world, "silt_harvester", "unit", rectifier.playerId as PlayerId, spawn.x, spawn.z, true);
+  if (resource) {
+    harvester.order = { kind: "gather", targetId: resource.id, phase: "to_node", timer: 0 };
+  }
+  pushEvent(world, "unitReady", "OK", harvester.id, undefined, undefined, definitions.silt_harvester.label);
+}
+
+function unitFootprintForDefinition(unitId: DefinitionId) {
+  return Math.max(1, Math.floor(definitions[unitId].footprint));
+}
+
+function productionFootprintOpen(world: WorldState, center: Vec2, footprint: number, staticBlocked: Set<string>, occupied: Set<string>) {
+  for (const cell of footprintCells(center, footprint)) {
+    const key = pathCellKey(cell);
+    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || occupied.has(key)) return false;
+  }
+  return true;
 }
 
 function updateCombat(world: WorldState) {
@@ -1865,11 +2019,12 @@ function runAi(world: WorldState) {
       logAiDecision(world, playerId, "dock_queue_open", `produce_${unitId}`, player.resources, units);
     }
   }
+  const pressureWaveOrdered = maybeLaunchPressureWave(world, playerId, player, units);
   if (player.powerDemand > player.powerSupply && core && player.resources >= definitions.power_array.cost && !player.buildingQueue.some((item) => item.id === "power_array")) {
     aiPlanBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 9 });
     logAiDecision(world, playerId, "low_power", "place_power_array", player.resources, units);
   }
-  if (units.length >= 8 || world.tick > 7 * 60 * TICKS_PER_SECOND) {
+  if (!pressureWaveOrdered && (units.length >= 8 || world.tick > 7 * 60 * TICKS_PER_SECOND)) {
     const target = world.map.starts[1];
     let ordered = 0;
     for (const unit of units) {
@@ -1880,6 +2035,31 @@ function runAi(world: WorldState) {
     }
     if (ordered > 0) logAiDecision(world, playerId, "attack_threshold_met", `attack_wave_${ordered}`, player.resources, units);
   }
+}
+
+function maybeLaunchPressureWave(world: WorldState, playerId: PlayerId, player: PlayerState, units: Entity[]) {
+  if (world.tick < AI_FIRST_PRESSURE_WAVE_TICK) return false;
+  if ((world.tick - AI_FIRST_PRESSURE_WAVE_TICK) % AI_PRESSURE_WAVE_INTERVAL_TICKS !== 0) return false;
+  const idleUnits = units.filter((unit) => unit.order.kind === "idle" && !unit.movement);
+  if (idleUnits.length < 3) return false;
+  const waveIndex = Math.floor((world.tick - AI_FIRST_PRESSURE_WAVE_TICK) / AI_PRESSURE_WAVE_INTERVAL_TICKS);
+  const target = pressureWaveTarget(world, playerId);
+  const waveSize = Math.min(idleUnits.length, 3 + Math.min(4, waveIndex));
+  for (const unit of idleUnits.slice(0, waveSize)) {
+    unit.order = makeMoveOrder(world, unit, target, "attackMove");
+  }
+  logAiDecision(world, playerId, "scheduled_pressure_wave", `pressure_wave_${waveSize}`, player.resources, units);
+  pushEvent(world, "pressureWave", "OK", undefined, undefined, waveSize, "敌方进攻波次");
+  return true;
+}
+
+function pressureWaveTarget(world: WorldState, attackerId: PlayerId) {
+  const defenderId: PlayerId = attackerId === 1 ? 2 : 1;
+  const target =
+    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "rectifier" && entity.completed) ??
+    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "silt_harvester" && entity.completed) ??
+    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "core_hub" && entity.completed);
+  return target ? { x: target.x, z: target.z } : world.map.starts[defenderId];
 }
 
 function aiPlaceReadyBuildings(world: WorldState, playerId: PlayerId, core: Entity) {

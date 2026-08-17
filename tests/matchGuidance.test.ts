@@ -4,7 +4,23 @@ import { definitions } from "../src/simulation/content";
 import type { DefinitionId, Entity, PlayerViewSnapshot } from "../src/simulation/types";
 
 describe("match guidance", () => {
-  it("starts with a harvest objective after confirming the core", () => {
+  it("starts by asking for a rectifier when the skirmish opens with only a core", () => {
+    const snapshot = makeSnapshot([building(1, "core_hub"), enemyBuilding(30, "core_hub"), resource(9)]);
+
+    const guidance = deriveMatchGuidance(snapshot);
+
+    expect(guidance.current).toMatchObject({
+      id: "build_rectifier",
+      status: "current",
+      progress: `${3600}/${definitions.rectifier.cost} 相壤`,
+    });
+    expect(guidance.steps.find((step) => step.id === "secure_core")).toMatchObject({ status: "done" });
+    expect(guidance.focus.blueprintIds).toEqual(["rectifier"]);
+    expect(guidance.focus.entityIds).toEqual([1]);
+    expect(guidance.focus.actionHint).toContain("整流站");
+  });
+
+  it("continues with a harvest objective after the rectifier is online", () => {
     const snapshot = makeSnapshot([building(1, "core_hub"), building(2, "rectifier"), unit(3, "silt_harvester"), unit(4, "anchor_squad"), resource(9)]);
 
     const guidance = deriveMatchGuidance(snapshot);
@@ -16,7 +32,7 @@ describe("match guidance", () => {
     });
     expect(guidance.steps.find((step) => step.id === "secure_core")).toMatchObject({ status: "done" });
     expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([3, 9]));
-    expect(guidance.focus.actionHint).toContain("右键");
+    expect(guidance.focus.actionHint).toContain("采析机");
   });
 
   it("advances through construction queues without requiring completed buildings first", () => {
@@ -35,7 +51,7 @@ describe("match guidance", () => {
     expect(guidance.focus.entityIds).toEqual([1]);
   });
 
-  it("recommends command and tech buildings before the reinforced permit", () => {
+  it("returns to strike-group production after the graybox factory is online", () => {
     const snapshot = makeSnapshot([
       building(1, "core_hub"),
       building(2, "rectifier"),
@@ -51,16 +67,16 @@ describe("match guidance", () => {
     const guidance = deriveMatchGuidance(snapshot);
 
     expect(guidance.current).toMatchObject({
-      id: "build_spire",
+      id: "field_strike_group",
       status: "current",
-      progress: "3600/900 相壤",
+      progress: "3/4 作战单位",
     });
-    expect(guidance.focus.blueprintIds).toEqual(["watch_spire"]);
-    expect(guidance.focus.entityIds).toEqual([8]);
-    expect(guidance.focus.actionHint).toContain("望标塔");
+    expect(guidance.focus.productionIds).toEqual(["mantle_tank", "line_skiff", "anchor_squad"]);
+    expect(guidance.focus.entityIds).toEqual(expect.arrayContaining([6, 7, 10]));
+    expect(guidance.focus.actionHint).toContain("兵工厂");
   });
 
-  it("returns to strike-group production after the permit is queued or researched", () => {
+  it("keeps strike-group production focused on the graybox unit chain even if advanced tech exists", () => {
     const queuedPermitSnapshot = makeSnapshot([
       building(1, "core_hub"),
       building(2, "rectifier"),
@@ -108,7 +124,7 @@ describe("match guidance", () => {
     expect(queuedGuidance.current).toMatchObject({ id: "field_strike_group", status: "current" });
     expect(queuedGuidance.focus.productionIds).toEqual(["mantle_tank", "line_skiff", "anchor_squad"]);
     expect(researchedGuidance.current).toMatchObject({ id: "field_strike_group", status: "current" });
-    expect(researchedGuidance.focus.productionIds).toEqual(["bulwark_car", "mantle_tank", "line_skiff", "anchor_squad"]);
+    expect(researchedGuidance.focus.productionIds).toEqual(["mantle_tank", "line_skiff", "anchor_squad"]);
   });
 
   it("prioritizes restoring power before adding more production pressure", () => {
@@ -147,8 +163,8 @@ describe("match guidance", () => {
 
     expect(guidance).toMatchObject({
       headline: "胜利：敌方主控已失效",
-      completedCount: 12,
-      totalCount: 12,
+      completedCount: 10,
+      totalCount: 10,
     });
     expect(guidance.current).toMatchObject({ progress: "对局结束" });
     expect(guidance.focus).toMatchObject({

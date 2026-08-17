@@ -1,8 +1,15 @@
 import { MAP_SIZE, type GameMap, type PlayerId, type TerrainCell, type Vec2 } from "./types";
 
 const idx = (x: number, z: number, size = MAP_SIZE) => z * size + x;
+const START_LOCATIONS = [
+  { x: 15, z: 16 },
+  { x: 80, z: 16 },
+  { x: 15, z: 79 },
+  { x: 80, z: 79 },
+] as const;
+const OPPOSITE_START_INDEX = [3, 2, 1, 0] as const;
 
-export function makeDusklineMap(): GameMap {
+export function makeDusklineMap(starts: Record<PlayerId, Vec2> = fixedStartPair()): GameMap {
   const cells: TerrainCell[] = [];
   for (let z = 0; z < MAP_SIZE; z += 1) {
     for (let x = 0; x < MAP_SIZE; x += 1) {
@@ -23,10 +30,11 @@ export function makeDusklineMap(): GameMap {
     }
   }
 
-  carveBase(cells, 15, 16);
-  carveBase(cells, 80, 79);
+  for (const start of START_LOCATIONS) carveBase(cells, start.x, start.z);
   carveRoad(cells, { x: 14, z: 20 }, { x: 82, z: 72 });
   carveRoad(cells, { x: 20, z: 14 }, { x: 72, z: 82 });
+  carveRoad(cells, { x: 82, z: 20 }, { x: 14, z: 72 });
+  carveRoad(cells, { x: 76, z: 14 }, { x: 24, z: 82 });
   carveRoad(cells, { x: 30, z: 48 }, { x: 66, z: 48 });
 
   return {
@@ -34,10 +42,36 @@ export function makeDusklineMap(): GameMap {
     size: MAP_SIZE,
     cells,
     starts: {
-      1: { x: 15, z: 16 },
-      2: { x: 80, z: 79 },
+      1: { ...starts[1] },
+      2: { ...starts[2] },
     },
   };
+}
+
+export function fixedStartPair(): Record<PlayerId, Vec2> {
+  return {
+    1: { ...START_LOCATIONS[0] },
+    2: { ...START_LOCATIONS[3] },
+  };
+}
+
+export function randomDiagonalStartPair(seed: number): Record<PlayerId, Vec2> {
+  const playerStartIndex = seededStartIndex(seed);
+  const aiStartIndex = OPPOSITE_START_INDEX[playerStartIndex];
+  return {
+    1: { ...START_LOCATIONS[playerStartIndex] },
+    2: { ...START_LOCATIONS[aiStartIndex] },
+  };
+}
+
+function seededStartIndex(seed: number) {
+  let value = seed | 0;
+  value ^= value >>> 16;
+  value = Math.imul(value, 0x7feb352d);
+  value ^= value >>> 15;
+  value = Math.imul(value, 0x846ca68b);
+  value ^= value >>> 16;
+  return (value >>> 0) % START_LOCATIONS.length;
 }
 
 function carveBase(cells: TerrainCell[], cx: number, cz: number) {

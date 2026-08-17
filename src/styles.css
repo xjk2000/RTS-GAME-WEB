@@ -877,7 +877,6 @@ select {
   transform: translate(-50%, -50%);
   box-shadow: 0 0 14px rgba(246, 212, 123, 0.86);
   pointer-events: none;
-  animation: minimap-pulse 1s ease-out infinite;
 }
 
 .minimap-alert-ping.underAttack,
@@ -915,7 +914,6 @@ select {
   padding: 7px 10px;
   transform: translate(-50%, -50%);
   font-size: 12px;
-  animation: edge-alert-breathe 0.9s ease-in-out infinite alternate;
 }
 
 .edge-alert.underAttack,
@@ -1272,6 +1270,11 @@ select {
   color: #f6d47b;
 }
 
+.mini-command:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
 .command-drawer {
   right: 14px;
   bottom: 14px;
@@ -1362,7 +1365,6 @@ select {
   box-shadow:
     inset 0 0 0 1px rgba(246, 212, 123, 0.18),
     0 0 18px rgba(246, 212, 123, 0.16);
-  animation: guide-card-pulse 1.15s ease-in-out infinite alternate;
 }
 
 .blueprint-card:disabled {
@@ -1640,6 +1642,77 @@ select {
 
 .production-grid {
   grid-template-columns: 1fr;
+}
+
+.producer-queues {
+  display: grid;
+  gap: 8px;
+}
+
+.producer-queue-group {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid rgba(201, 235, 220, 0.14);
+  background: rgba(8, 16, 17, 0.58);
+}
+
+.producer-queue-head,
+.producer-queue-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+.producer-queue-head span {
+  color: #f4faef;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.producer-queue-head small {
+  justify-self: end;
+  color: #f6d47b;
+  font-size: 10px;
+}
+
+.producer-queue-row {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 7px;
+  border: 1px solid rgba(126, 231, 135, 0.16);
+  background: rgba(24, 37, 37, 0.72);
+  color: #d9ede2;
+  text-align: left;
+  cursor: pointer;
+}
+
+.producer-queue-row.selected,
+.producer-queue-row:hover {
+  border-color: rgba(246, 212, 123, 0.56);
+  background: rgba(42, 54, 45, 0.92);
+}
+
+.producer-queue-name {
+  color: #9fffee;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.producer-queue-items {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.producer-queue-items small {
+  padding: 2px 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #c7d7d0;
+  font-size: 10px;
 }
 
 .production-card {

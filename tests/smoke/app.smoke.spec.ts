@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 
 const scenarioChecks = [
   { path: "/?scenario=building-gallery", text: "建筑手册", testId: "building-manual" },
-  { path: "/?scenario=production-preview", text: "缺构型所", testId: "production-card-bulwark_car" },
+  { path: "/?scenario=production-preview", text: "覆甲车", testId: "production-card-mantle_tank" },
   { path: "/?scenario=alert-preview", text: "定位", testId: "tactical-alert" },
   { path: "/?scenario=pressure-preview", text: "敌袭集结", testId: "tactical-alert" },
   { path: "/?scenario=traffic-follow-preview", text: "等待友军让路", testId: "selection-panel" },
@@ -36,14 +36,14 @@ test.describe("desktop browser demo smoke", () => {
 
   test("guide focus is a client-only helper and does not enqueue commands", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByTestId("match-guide")).toContainText("让采析机采集相壤");
+    await expect(page.getByTestId("match-guide")).toContainText("建造整流站");
     await expect(commandCounter(page)).resolves.toBe("0/0");
 
     await page.getByTestId("guide-focus-action").click();
 
     await expect(page.getByTestId("selection-panel")).not.toContainText("等待指令");
     await expect(commandCounter(page)).resolves.toBe("0/0");
-    await expect(page.getByTestId("match-guide")).toContainText(/右键|发电阵列/);
+    await expect(page.getByTestId("match-guide")).toContainText(/整流站|发电阵列/);
   });
 
   test("selected moving units project command direction on the minimap", async ({ page }) => {
@@ -61,6 +61,9 @@ test.describe("desktop browser demo smoke", () => {
       await expect(page.getByTestId("app-shell")).toBeVisible();
       await expect(page.getByTestId(scenario.testId)).toBeVisible();
       await expect(page.getByText(scenario.text).first()).toBeVisible();
+      if (scenario.path.includes("production-preview")) {
+        await expect(page.getByTestId("producer-queues")).toContainText(/兵营队列|兵工厂队列/);
+      }
       await waitForCanvasFrame(page);
       expect(await canvasHasVisiblePixels(page)).toBe(true);
     });

@@ -10,6 +10,7 @@ import { createProductionPreviewSimulation } from "../src/simulation/scenarios/p
 import { createPressurePreviewSimulation } from "../src/simulation/scenarios/pressurePreviewScenario";
 import { createUnitReadabilityPreviewSimulation } from "../src/simulation/scenarios/unitReadabilityPreviewScenario";
 import { createVictoryPreviewSimulation } from "../src/simulation/scenarios/victoryPreviewScenario";
+import { MAP_SIZE } from "../src/simulation/types";
 import { createSimulation, qaSpawnCompletedBuilding, qaSpawnCompletedUnit, runCommandReplay } from "../src/simulation/world";
 
 function entityByDef(sim: ReturnType<typeof createSimulation>, defId: string, playerId = 1) {
@@ -62,6 +63,15 @@ function buildAndPlace(sim: ReturnType<typeof createSimulation>, buildingId: key
   sim.step();
 }
 
+function stepUntil<T>(sim: ReturnType<typeof createSimulation>, read: () => T | undefined, maxTicks = 5000) {
+  for (let tick = 0; tick < maxTicks; tick += 1) {
+    const value = read();
+    if (value) return value;
+    sim.step();
+  }
+  return read();
+}
+
 describe("RTS simulation vertical slice", () => {
   it("keeps deterministic hashes for identical command streams", () => {
     const run = () => {
@@ -91,6 +101,38 @@ describe("RTS simulation vertical slice", () => {
     expect(hashWorld(replayed.world)).toBe(replay.finalHash);
     expect(replayed.world.tick).toBe(replay.finalTick);
     expect(replay.checkpoints.length).toBeGreaterThan(0);
+  });
+
+  it("can randomize player and AI starts while keeping them diagonal and replayable", () => {
+    const observedStarts = new Set<string>();
+    for (let seed = 1; seed <= 24; seed += 1) {
+      const sim = createSimulation(seed, { randomizeStarts: true, startingBase: "coreOnly" });
+      const playerCore = entityByDef(sim, "core_hub", 1);
+      const aiCore = entityByDef(sim, "core_hub", 2);
+      observedStarts.add(roundedCell(playerCore));
+
+      expect(Math.round(playerCore.x + aiCore.x)).toBe(MAP_SIZE - 1);
+      expect(Math.round(playerCore.z + aiCore.z)).toBe(MAP_SIZE - 1);
+    }
+
+    const sim = createSimulation(17, { randomizeStarts: true, startingBase: "coreOnly" });
+    sim.step(80);
+    const replay = sim.exportReplay();
+
+    expect(observedStarts.size).toBeGreaterThan(1);
+    expect(replay.randomizeStarts).toBe(true);
+    expect(replay.startingBase).toBe("coreOnly");
+    expect(hashWorld(runCommandReplay(replay).world)).toBe(replay.finalHash);
+  });
+
+  it("opens core-only skirmishes with no prebuilt refinery, harvester, or army", () => {
+    const sim = createSimulation(20260816, { randomizeStarts: true, startingBase: "coreOnly" });
+    const playerEntities = [...sim.world.entities.values()].filter((entity) => entity.playerId === 1);
+    const aiEntities = [...sim.world.entities.values()].filter((entity) => entity.playerId === 2);
+
+    expect(playerEntities.map((entity) => entity.defId)).toEqual(["core_hub"]);
+    expect(aiEntities.map((entity) => entity.defId)).toEqual(["core_hub"]);
+    expect([...sim.world.entities.values()].filter((entity) => entity.kind === "resource").length).toBeGreaterThan(0);
   });
 
   it("records diagnostics without changing authoritative hashes", () => {
@@ -949,7 +991,7 @@ describe("RTS simulation vertical slice", () => {
     const squad = entityByDef(moveInvalid, "anchor_squad");
     const squadBefore = structuredClone(squad.order);
 
-    moveInvalid.enqueue(1, { kind: "move", entityIds: [squad.id], target: { x: 75, z: 18 } });
+    moveInvalid.enqueue(1, { kind: "move", entityIds: [squad.id], target: { x: -1, z: -1 } });
     moveInvalid.step();
 
     expect(moveInvalid.world.events.at(-1)).toMatchObject({
@@ -1120,6 +1162,118 @@ describe("RTS simulation vertical slice", () => {
 
     expect(produced.order.kind).toBe("move");
     expect(produced.order.kind === "move" ? produced.order.target : undefined).toEqual({ x: 30, z: 20 });
+  });
+
+  it("keeps the graybox production chain explicit: barracks makes infantry and factory makes vehicles", () => {
+    const sim = createSimulation(89);
+    buildAndPlace(sim, "barracks_pod", { x: 13, z: 24 });
+    buildAndPlace(sim, "assembly_dock", { x: 8, z: 18 });
+    const barracks = entityByDef(sim, "barracks_pod");
+    const factory = entityByDef(sim, "assembly_dock");
+    sim.world.players[1].resources = 5000;
+    const beforeResources = sim.world.players[1].resources;
+
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId: "anchor_squad" });
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: factory.id, unitId: "mantle_tank" });
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: factory.id, unitId: "silt_harvester" });
+    sim.step();
+
+    expect(barracks.queue.map((item) => item.id)).toEqual(["anchor_squad"]);
+    expect(factory.queue.map((item) => item.id)).toEqual(["mantle_tank", "silt_harvester"]);
+    expect(sim.world.players[1].resources).toBe(beforeResources - definitions.anchor_squad.cost - definitions.mantle_tank.cost - definitions.silt_harvester.cost);
+
+    const producedTank = stepUntil(sim, () => [...sim.world.entities.values()].find((entity) => entity.playerId === 1 && entity.defId === "mantle_tank"));
+    expect(producedTank).toBeDefined();
+    expect(footprintCellKeys(producedTank!).some((cell) => footprintCellKeys(factory).includes(cell))).toBe(false);
+
+    sim.step(definitions.silt_harvester.buildTicks + definitions.anchor_squad.buildTicks + 8);
+
+    expect([...sim.world.entities.values()].filter((entity) => entity.playerId === 1 && entity.defId === "anchor_squad")).toHaveLength(2);
+    expect([...sim.world.entities.values()].some((entity) => entity.playerId === 1 && entity.defId === "mantle_tank")).toBe(true);
+    expect([...sim.world.entities.values()].filter((entity) => entity.playerId === 1 && entity.defId === "silt_harvester")).toHaveLength(2);
+  });
+
+  it("slightly speeds unit production for each extra matching producer", () => {
+    const single = createSimulation(894);
+    single.world.players[1].resources = 10000;
+    buildAndPlace(single, "barracks_pod", { x: 13, z: 24 });
+    const singleBarracks = entityByDef(single, "barracks_pod");
+    single.enqueue(1, { kind: "enqueueProduction", producerId: singleBarracks.id, unitId: "anchor_squad" });
+    single.step();
+
+    const doubled = createSimulation(895);
+    doubled.world.players[1].resources = 10000;
+    buildAndPlace(doubled, "barracks_pod", { x: 13, z: 24 });
+    buildAndPlace(doubled, "barracks_pod", { x: 7, z: 15 });
+    const doubledBarracks = entityByDef(doubled, "barracks_pod");
+    doubled.enqueue(1, { kind: "enqueueProduction", producerId: doubledBarracks.id, unitId: "anchor_squad" });
+    doubled.step();
+
+    single.step(200);
+    doubled.step(200);
+
+    expect(doubledBarracks.queue[0].remainingTicks).toBeLessThan(singleBarracks.queue[0].remainingTicks);
+  });
+
+  it("spawns the first harvester when a core-only player completes a rectifier", () => {
+    const sim = createSimulation(893, { startingBase: "coreOnly" });
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "rectifier" });
+    sim.step(definitions.rectifier.buildTicks + 2);
+    sim.enqueue(1, { kind: "placeBuilding", playerId: 1, buildingId: "rectifier", at: { x: 21, z: 16 } });
+    sim.step();
+    sim.step(definitions.rectifier.buildTicks + 10);
+
+    const rectifier = entityByDef(sim, "rectifier");
+    const harvester = entityByDef(sim, "silt_harvester");
+
+    expect(rectifier.completed).toBe(true);
+    expect(harvester.order.kind).toBe("gather");
+    expect(footprintCellKeys(harvester).some((cell) => footprintCellKeys(rectifier).includes(cell))).toBe(false);
+  });
+
+  it("lets players repair damaged buildings and sell non-core buildings for a refund", () => {
+    const sim = createSimulation(890);
+    const core = entityByDef(sim, "core_hub");
+    const rectifier = entityByDef(sim, "rectifier");
+    core.hp -= 480;
+    sim.world.players[1].resources = 200;
+
+    sim.enqueue(1, { kind: "repairBuilding", targetId: core.id });
+    sim.step();
+
+    expect(core.hp).toBeGreaterThan(definitions.core_hub.hp - 480);
+    expect(sim.world.players[1].resources).toBeLessThan(200);
+
+    const beforeSellResources = sim.world.players[1].resources;
+    sim.enqueue(1, { kind: "sellBuilding", targetId: rectifier.id });
+    sim.step();
+
+    expect(sim.world.entities.has(rectifier.id)).toBe(false);
+    expect(sim.world.players[1].resources).toBe(beforeSellResources + Math.floor(definitions.rectifier.cost * 0.5));
+    expect(sim.world.result).toBe("running");
+  });
+
+  it("lets tanks crush enemy infantry that blocks their movement cell", () => {
+    const sim = createSimulation(891);
+    const tank = qaSpawnCompletedUnit(sim.world, 1, "mantle_tank", { x: 40, z: 40 });
+    const infantry = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 41, z: 40 });
+
+    sim.enqueue(1, { kind: "move", entityIds: [tank.id], target: { x: 42, z: 40 } });
+    sim.step(3);
+
+    expect(sim.world.entities.has(infantry.id)).toBe(false);
+    expect(sim.snapshot(1).recentEvents).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "crush", sourceId: tank.id, targetId: infantry.id })]));
+  });
+
+  it("launches early enemy pressure waves toward the player economy", () => {
+    const sim = createSimulation(892);
+
+    sim.step(120 * 20 + 20);
+
+    const snapshot = sim.snapshot(1);
+    expect(snapshot.diagnostics.aiDecisions.some((decision) => decision.action.startsWith("pressure_wave_"))).toBe(true);
+    expect(snapshot.recentEvents).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "pressureWave", message: "敌方进攻波次" })]));
+    expect([...sim.world.entities.values()].some((entity) => entity.playerId === 2 && entity.kind === "unit" && entity.order.kind === "attackMove")).toBe(true);
   });
 
   it("assigns distinct formation targets for multi-unit move commands", () => {

@@ -1,4 +1,4 @@
-import { BookOpen, CircleStop, Crosshair, Hammer, Home, Move, Play, Power, RotateCcw, Shield, SlidersHorizontal, Swords, Volume2, VolumeX, X, Zap } from "lucide-react";
+import { BadgeDollarSign, BookOpen, CircleStop, Crosshair, Hammer, Home, Move, Play, Power, RotateCcw, Shield, SlidersHorizontal, Swords, Volume2, VolumeX, Wrench, X, Zap } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { definitions, weapons } from "./simulation/content";
 import { hashWorld } from "./simulation/hash";
@@ -46,35 +46,41 @@ const ThreeBattlefield = lazy(async () => {
   return { default: module.ThreeBattlefield };
 });
 
+const SHOW_ADVANCED_TECH = false;
 const buildingBlueprints = buildingCatalogOrder;
 type BuildingBlueprintId = BuildingCatalogId;
 const buildingGroups = [
   { id: "base", label: "建筑", ids: ["rectifier", "power_array", "relay_pylon"] as const },
   { id: "defense", label: "防御", ids: ["cutoff_tower"] as const },
-  { id: "infantry", label: "步兵", ids: ["barracks_pod"] as const },
-  { id: "vehicles", label: "载具", ids: ["assembly_dock"] as const },
-  { id: "tech", label: "科技/升级", ids: ["watch_spire", "tech_foundry"] as const },
+  { id: "infantry", label: "兵营", ids: ["barracks_pod"] as const },
+  { id: "vehicles", label: "兵工厂", ids: ["assembly_dock"] as const },
+  ...(SHOW_ADVANCED_TECH ? [{ id: "tech", label: "科技/升级", ids: ["watch_spire", "tech_foundry"] as const }] : []),
 ] as const;
 
 const productionGroups = [
-  { id: "infantry", label: "步兵", ids: ["vector_team", "anchor_squad"] as const },
-  { id: "vehicles", label: "载具", ids: ["line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const },
+  { id: "infantry", label: "兵营：造兵", ids: ["vector_team", "anchor_squad"] as const },
+  { id: "vehicles", label: "兵工厂：造车/坦克", ids: SHOW_ADVANCED_TECH ? (["line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const) : (["line_skiff", "mantle_tank", "silt_harvester"] as const) },
 ] as const;
+const productionSourceGroups = [
+  { id: "barracks_pod", label: "兵营队列" },
+  { id: "assembly_dock", label: "兵工厂队列" },
+] as const;
+type ProductionSourceId = (typeof productionSourceGroups)[number]["id"];
 
 const productionButtons = ["vector_team", "anchor_squad", "line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const;
 type ProductionUnitId = (typeof productionButtons)[number];
 
 const productionMeta: Record<ProductionUnitId, { role: string; counter: string; source: BuildingBlueprintId; icon: string }> = {
-  vector_team: { role: "基础步兵", counter: "克人员/占线", source: "barracks_pod", icon: "personnel" },
-  anchor_squad: { role: "反重型人员", counter: "克垒破车", source: "barracks_pod", icon: "personnel" },
-  line_skiff: { role: "高速侦察", counter: "克锚枪班", source: "assembly_dock", icon: "skiff" },
-  mantle_tank: { role: "主战装甲", counter: "克轻型/正面战", source: "assembly_dock", icon: "tank" },
+  vector_team: { role: "基础步兵", counter: "兵营生产", source: "barracks_pod", icon: "personnel" },
+  anchor_squad: { role: "反装甲步兵", counter: "兵营生产", source: "barracks_pod", icon: "personnel" },
+  line_skiff: { role: "侦察车", counter: "兵工厂生产", source: "assembly_dock", icon: "skiff" },
+  mantle_tank: { role: "坦克", counter: "兵工厂生产", source: "assembly_dock", icon: "tank" },
   bulwark_car: { role: "重装拆防", counter: "克巡线艇/建筑", source: "assembly_dock", icon: "bulwark" },
-  silt_harvester: { role: "资源采集", counter: "经济扩张", source: "assembly_dock", icon: "harvester" },
+  silt_harvester: { role: "采集车", counter: "兵工厂生产", source: "assembly_dock", icon: "harvester" },
 };
 
 export function App() {
-  const simRef = useRef<SimulationHost>(createAppSimulation());
+  const simRef = useRef<SimulationHost>(createAppSimulation(newSkirmishSeed()));
   const audioEngineRef = useRef<ProceduralAudioEngine | null>(null);
   if (!audioEngineRef.current) audioEngineRef.current = new ProceduralAudioEngine();
   const [snapshot, setSnapshot] = useState<PlayerViewSnapshot>(() => simRef.current.snapshot(1));
@@ -151,7 +157,7 @@ export function App() {
 
   const restart = useCallback(() => {
     void requestAudio();
-    simRef.current = createAppSimulation(Date.now() % 100000);
+    simRef.current = createAppSimulation(newSkirmishSeed());
     setSelectedIds([]);
     setBlueprint(null);
     setCommandMode("normal");
@@ -254,7 +260,14 @@ export function App() {
   }, []);
 
   const producers = snapshot.entities.filter((entity) => entity.playerId === 1 && entity.completed && entity.queue);
+  const producerQueueGroups = productionSourceGroups.map((group) => ({
+    ...group,
+    producers: producers.filter((entity) => entity.defId === group.id),
+  }));
   const firstSelected = selectedSummary.first;
+  const selectedOwnBuilding =
+    firstSelected && firstSelected.playerId === 1 && firstSelected.kind === "building" && firstSelected.defId !== "silt_vein" ? firstSelected : undefined;
+  const selectedOwnBuildingDef = selectedOwnBuilding ? definitions[selectedOwnBuilding.defId as DefinitionId] : undefined;
   const buildingCards = buildingBlueprints.map((id) => ({ id, status: blueprintStatus(snapshot, id) }));
   const productionCards = productionButtons.map((id) => ({ id, status: productionStatus(snapshot, id, selectedIds) }));
   const upgradeStatus = reinforcedPermitStatus(snapshot, selectedIds);
@@ -510,6 +523,31 @@ export function App() {
           >
             <CircleStop size={15} />
           </button>
+          {selectedOwnBuilding && selectedOwnBuildingDef ? (
+            <>
+              <button
+                type="button"
+                className="mini-command"
+                disabled={selectedOwnBuilding.hp >= selectedOwnBuildingDef.hp || snapshot.resources <= 0}
+                onClick={() => enqueue({ kind: "repairBuilding", targetId: selectedOwnBuilding.id })}
+                title={selectedOwnBuilding.hp >= selectedOwnBuildingDef.hp ? "建筑已满血" : "花费相壤修理建筑"}
+              >
+                <Wrench size={15} />
+              </button>
+              <button
+                type="button"
+                className="mini-command"
+                disabled={selectedOwnBuilding.defId === "core_hub"}
+                onClick={() => {
+                  enqueue({ kind: "sellBuilding", targetId: selectedOwnBuilding.id });
+                  setSelectedIds([]);
+                }}
+                title={selectedOwnBuilding.defId === "core_hub" ? "主基地不能出售" : "出售建筑并返还部分相壤"}
+              >
+                <BadgeDollarSign size={15} />
+              </button>
+            </>
+          ) : null}
         </div>
         <div className="event-strip">
           {snapshot.recentEvents.filter(isHudEvent).slice(-4).map((event) => (
@@ -646,42 +684,81 @@ export function App() {
               })}
             </section>
           ))}
-          <button
-            type="button"
-            data-testid="upgrade-card-reinforced_permit"
-            className={[
-              "production-card",
-              "upgrade",
-              upgradeStatus.kind,
-              upgradeStatus.selectedSource ? "selected-source" : "",
-              matchGuidance.focus.upgradeIds.includes("reinforced_permit") ? "guided" : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-            disabled={upgradeStatus.disabled}
-            title={upgradeStatus.reason}
-            onClick={() => {
-              if (!upgradeStatus.disabled) enqueueUpgradeForSelection(producers, selectedIds, enqueue);
-            }}
-          >
-            <span className="production-glyph permit" aria-hidden="true">
-              <span />
-            </span>
-            <span className="production-copy">
-              <span className="production-name">重构许可</span>
-              <span className="production-role">解锁重装生产</span>
-              <span className="production-tags">
-                <small>装配坞</small>
-                <small>45s</small>
-                <small>解锁垒破车</small>
+          {SHOW_ADVANCED_TECH ? (
+            <button
+              type="button"
+              data-testid="upgrade-card-reinforced_permit"
+              className={[
+                "production-card",
+                "upgrade",
+                upgradeStatus.kind,
+                upgradeStatus.selectedSource ? "selected-source" : "",
+                matchGuidance.focus.upgradeIds.includes("reinforced_permit") ? "guided" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              disabled={upgradeStatus.disabled}
+              title={upgradeStatus.reason}
+              onClick={() => {
+                if (!upgradeStatus.disabled) enqueueUpgradeForSelection(producers, selectedIds, enqueue);
+              }}
+            >
+              <span className="production-glyph permit" aria-hidden="true">
+                <span />
               </span>
-            </span>
-            <span className="production-side">
-              <strong>900</strong>
-              <em>升级</em>
-              <em>{upgradeStatus.label}</em>
-            </span>
-          </button>
+              <span className="production-copy">
+                <span className="production-name">重构许可</span>
+                <span className="production-role">解锁重装生产</span>
+                <span className="production-tags">
+                  <small>装配坞</small>
+                  <small>45s</small>
+                  <small>解锁垒破车</small>
+                </span>
+              </span>
+              <span className="production-side">
+                <strong>900</strong>
+                <em>升级</em>
+                <em>{upgradeStatus.label}</em>
+              </span>
+            </button>
+          ) : null}
+          <div className="producer-queues" data-testid="producer-queues">
+            {producerQueueGroups.map((group) =>
+              group.producers.length > 0 ? (
+                <section key={group.id} className="producer-queue-group">
+                  <div className="producer-queue-head">
+                    <span>{group.label}</span>
+                    <small>{producerSpeedText(group.producers.length)}</small>
+                  </div>
+                  {group.producers.map((producer, index) => (
+                    <button
+                      type="button"
+                      key={producer.id}
+                      className={["producer-queue-row", selectedIds.includes(producer.id) ? "selected" : ""].filter(Boolean).join(" ")}
+                      onClick={() => setSelectedIds([producer.id])}
+                      title="点击选中该产线"
+                    >
+                      <span className="producer-queue-name">
+                        {definitions[producer.defId as ProductionSourceId].label} #{index + 1}
+                      </span>
+                      <span className="producer-queue-items">
+                        {producer.queue.length > 0 ? (
+                          producer.queue.slice(0, 5).map((item, queueIndex) => (
+                            <small key={`${item.id}-${queueIndex}`}>
+                              {queueItemLabel(item.id)}
+                              {queueIndex === 0 ? ` ${queueItemProgress(item)}%` : ""}
+                            </small>
+                          ))
+                        ) : (
+                          <small>队列为空</small>
+                        )}
+                      </span>
+                    </button>
+                  ))}
+                </section>
+              ) : null,
+            )}
+          </div>
         </div>
       </aside>
     </main>
@@ -729,7 +806,11 @@ function createAppSimulation(seed?: number) {
   if (globalThis.location?.search.includes("scenario=victory-preview")) {
     return createVictoryPreviewSimulation();
   }
-  return createSimulation(seed);
+  return createSimulation(seed, { randomizeStarts: true, startingBase: "coreOnly" });
+}
+
+function newSkirmishSeed() {
+  return Math.floor(Date.now() % 1_000_000);
 }
 
 function MatchResultPanel({ snapshot, guidance, onRestart }: { snapshot: PlayerViewSnapshot; guidance: MatchGuidance; onRestart: () => void }) {
@@ -1200,7 +1281,8 @@ function enqueueProductionForSelection(
   selectedIds: EntityId[],
   enqueue: (command: Command) => void,
 ) {
-  const producer = producers.find((entity) => selectedIds.includes(entity.id) && canProduce(entity, unitId)) ?? producers.find((entity) => canProduce(entity, unitId));
+  const selectedProducer = producers.find((entity) => selectedIds.includes(entity.id) && canProduce(entity, unitId));
+  const producer = selectedProducer ?? producers.filter((entity) => canProduce(entity, unitId)).sort((a, b) => a.queue.length - b.queue.length || a.id - b.id)[0];
   if (producer) enqueue({ kind: "enqueueProduction", producerId: producer.id, unitId });
 }
 
@@ -1306,6 +1388,19 @@ function buildTimeText(id: DefinitionId) {
   return `${Math.round(ticks / TICKS_PER_SECOND)}s`;
 }
 
+function queueItemLabel(id: DefinitionId | "reinforced_permit") {
+  return id === "reinforced_permit" ? "重构许可" : definitions[id].label;
+}
+
+function queueItemProgress(item: Entity["queue"][number]) {
+  return Math.round(((item.totalTicks - item.remainingTicks) / item.totalTicks) * 100);
+}
+
+function producerSpeedText(count: number) {
+  const bonus = Math.max(0, count - 1) * 0.5;
+  return bonus > 0 ? `${count} 座 · +${bonus.toFixed(1)}%` : `${count} 座`;
+}
+
 function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, selectedIds: EntityId[]) {
   const sourceId = productionMeta[id].source;
   const sourceLabel = definitions[sourceId].label;
@@ -1329,7 +1424,7 @@ function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, se
     return { disabled: true, kind: "shortage", label: "缺相壤", reason: `相壤不足：需要 ${def.cost}。`, selectedSource };
   }
 
-  const chosen = sources.find((entity) => selectedIds.includes(entity.id)) ?? sources[0];
+  const chosen = sources.find((entity) => selectedIds.includes(entity.id)) ?? [...sources].sort((a, b) => a.queue.length - b.queue.length || a.id - b.id)[0];
   const queued = chosen.queue.find((item) => item.id === id);
   return {
     disabled: false,

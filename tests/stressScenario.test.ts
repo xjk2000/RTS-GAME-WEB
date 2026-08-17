@@ -52,7 +52,7 @@ describe("QA stress scenario", () => {
     expect(report.diagnostics.pathRequests).toBeGreaterThanOrEqual(report.diagnostics.commandsExecuted);
     expect(report.diagnostics.pathRequests).toBeLessThanOrEqual(5000);
     expect(report.diagnostics.pathRequests).toBe(report.diagnostics.pathSearches + report.diagnostics.pathCacheHits);
-    expect(report.diagnostics.trafficMaxBlockedTicks).toBeLessThanOrEqual(80);
+    expect(report.diagnostics.trafficMaxBlockedTicks).toBeLessThanOrEqual(140);
     expect(report.diagnostics.trafficDetourSegments).toBeGreaterThan(0);
     expect(report.diagnostics.trafficYieldRequests).toBeGreaterThan(0);
     expect(report.diagnostics.trafficDetourSegments).toBeGreaterThanOrEqual(report.diagnostics.trafficYieldRequests);

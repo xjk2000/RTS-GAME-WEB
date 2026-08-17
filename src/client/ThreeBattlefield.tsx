@@ -79,6 +79,25 @@ const VISUAL_SNAPSHOT_MS = 1000 / TICKS_PER_SECOND;
 const MIN_VISUAL_MOVE_MS = 50;
 const VISUAL_PATH_LOOKAHEAD_CELLS = 7;
 const COMMAND_PATH_PREVIEW_POINTS = 8;
+const USE_GRAYBOX_VISUALS = true;
+const GRAYBOX_LABELS: Partial<Record<DefinitionId | "silt_vein", string>> = {
+  core_hub: "基地",
+  rectifier: "矿场",
+  power_array: "发电厂",
+  barracks_pod: "兵营",
+  assembly_dock: "兵工厂",
+  watch_spire: "雷达塔",
+  tech_foundry: "科技所",
+  relay_pylon: "电网柱",
+  cutoff_tower: "防御塔",
+  vector_team: "步兵",
+  anchor_squad: "反甲兵",
+  line_skiff: "轻型车",
+  mantle_tank: "坦克",
+  bulwark_car: "重型车",
+  silt_harvester: "采集车",
+  silt_vein: "矿脉",
+};
 
 type EntityRenderPose = {
   x: number;
@@ -194,6 +213,7 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
   const dragStart = useRef<{ x: number; y: number } | null>(null);
   const [dragBox, setDragBox] = useState<null | { x: number; y: number; w: number; h: number }>(null);
   const [hoverCell, setHoverCell] = useState<Vec2 | null>(null);
+  const [hoverEntityId, setHoverEntityId] = useState<EntityId | null>(null);
   const [assetRevision, setAssetRevision] = useState(0);
 
   latestSnapshot.current = snapshot;
@@ -201,7 +221,7 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
-    const runtime = createRuntime(mount, () => setAssetRevision((revision) => revision + 1));
+    const runtime = createRuntime(mount, map.starts[snapshot.playerId], () => setAssetRevision((revision) => revision + 1));
     runtimeRef.current = runtime;
     buildTerrain(runtime, map);
     renderTerrainProps(runtime, map);
@@ -255,10 +275,10 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
     const runtime = runtimeRef.current;
     if (!runtime) return;
     renderEntities(runtime, map, snapshot, selectedIds);
-    renderSelectionOverlays(runtime, map, snapshot, selectedIds, guidanceFocus);
+    renderSelectionOverlays(runtime, map, snapshot, selectedIds, guidanceFocus, hoverEntityId);
     renderCombatEffects(runtime, map, snapshot, feedback);
     renderFog(runtime, snapshot);
-  }, [assetRevision, feedback, guidanceFocus, map, snapshot, selectedIds]);
+  }, [assetRevision, feedback, guidanceFocus, hoverEntityId, map, snapshot, selectedIds]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
@@ -292,7 +312,11 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
       }}
       onPointerMove={(event) => {
         const runtime = runtimeRef.current;
-        if (runtime) setHoverCell(pick(runtime, event.clientX, event.clientY, latestSnapshot.current).position);
+        if (runtime) {
+          const hit = pick(runtime, event.clientX, event.clientY, latestSnapshot.current);
+          setHoverCell(hit.position);
+          setHoverEntityId(hit.entity && (hit.entity.kind === "building" || hit.entity.kind === "construction") ? hit.entity.id : null);
+        }
         if (!dragStart.current) return;
         const x = Math.min(dragStart.current.x, event.clientX);
         const y = Math.min(dragStart.current.y, event.clientY);
@@ -302,6 +326,7 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
       }}
       onPointerLeave={() => {
         setHoverCell(null);
+        setHoverEntityId(null);
         setDragBox(null);
         dragStart.current = null;
       }}
@@ -334,7 +359,7 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
   );
 }
 
-function createRuntime(mount: HTMLDivElement, onAssetLibraryChange: () => void): Runtime {
+function createRuntime(mount: HTMLDivElement, cameraTarget: Vec2, onAssetLibraryChange: () => void): Runtime {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   mount.appendChild(renderer.domElement);
@@ -389,7 +414,7 @@ function createRuntime(mount: HTMLDivElement, onAssetLibraryChange: () => void):
     assetLibrary: new RuntimeGlbAssetLibrary(undefined, onAssetLibraryChange),
     entityRenderPoses: new Map(),
     entityObjects: new Map(),
-    cameraTarget: { x: 22, z: 24 },
+    cameraTarget: { ...cameraTarget },
     zoom: 30,
   };
 }
@@ -448,6 +473,7 @@ function buildTerrain(runtime: Runtime, map: GameMap) {
 
 function renderTerrainProps(runtime: Runtime, map: GameMap) {
   disposeGroup(runtime.terrainProps);
+  if (USE_GRAYBOX_VISUALS) return;
   for (const placement of terrainRidgePlacements(map)) {
     const asset = runtime.assetLibrary.request("terrain_ridge");
     const prop = asset.object ?? makeTerrainRidgeFallback();
@@ -566,6 +592,7 @@ function entityObjectRenderKey(runtime: Runtime, entity: Entity, selected: boole
 }
 
 function runtimeAssetStatusForEntity(runtime: Runtime, entity: Entity) {
+  if (USE_GRAYBOX_VISUALS) return "graybox";
   if (entity.kind === "resource") return runtime.assetLibrary.peek("terrain_silt_vein").status;
   if (isUnitVisualSpecId(entity.defId)) return runtime.assetLibrary.peek(unitVisualSpecFor(entity.defId).assetId).status;
   if (isBuildingCatalogId(entity.defId)) return runtime.assetLibrary.peek(buildingVisualSpecFor(entity.defId).assetId).status;
@@ -1374,11 +1401,22 @@ function easeOutBack(value: number) {
   return 1 - Math.pow(1 - t, 3);
 }
 
-function renderSelectionOverlays(runtime: Runtime, map: GameMap, snapshot: PlayerViewSnapshot, selectedIds: EntityId[], guidanceFocus: GuidanceFocus) {
+function renderSelectionOverlays(
+  runtime: Runtime,
+  map: GameMap,
+  snapshot: PlayerViewSnapshot,
+  selectedIds: EntityId[],
+  guidanceFocus: GuidanceFocus,
+  hoverEntityId: EntityId | null,
+) {
   disposeGroup(runtime.overlays);
   const guidanceEntities = snapshot.entities.filter((entity) => guidanceFocus.entityIds.includes(entity.id));
   for (const entity of guidanceEntities) {
     runtime.overlays.add(makeGuidanceOverlay(map, entity));
+  }
+  const hovered = hoverEntityId ? snapshot.entities.find((entity) => entity.id === hoverEntityId) : undefined;
+  if (hovered && (hovered.kind === "building" || hovered.kind === "construction") && hovered.defId !== "silt_vein") {
+    runtime.overlays.add(makeBuildingHoverHealthOverlay(map, hovered));
   }
   const selected = snapshot.entities.filter((entity) => selectedIds.includes(entity.id));
   for (const entity of snapshot.entities) {
@@ -1410,6 +1448,42 @@ function renderSelectionOverlays(runtime: Runtime, map: GameMap, snapshot: Playe
       if (overlay) runtime.overlays.add(overlay);
     }
   }
+}
+
+function makeBuildingHoverHealthOverlay(map: GameMap, entity: Entity) {
+  const group = new THREE.Group();
+  const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
+  const maxHp = Math.max(1, def?.hp ?? entity.hp);
+  const hpRatio = Math.max(0, Math.min(1, entity.hp / maxHp));
+  const width = Math.max(2.4, (def?.footprint ?? 2) * 0.86);
+  const y = terrainY(map, entity.x, entity.z) + hoverHealthBarHeight(entity) + 0.5;
+  const color = hpRatio > 0.5 ? 0x7ee787 : hpRatio > 0.25 ? 0xf6d47b : 0xff6761;
+  const frame = new THREE.Mesh(
+    new THREE.BoxGeometry(width + 0.18, 0.16, 0.22),
+    new THREE.MeshBasicMaterial({ color: 0x050808, transparent: true, opacity: 0.84, depthWrite: false }),
+  );
+  const fill = new THREE.Mesh(
+    new THREE.BoxGeometry(Math.max(0.08, width * hpRatio), 0.18, 0.24),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.96, depthWrite: false }),
+  );
+  const tickMaterial = new THREE.MeshBasicMaterial({ color: 0xdffbf7, transparent: true, opacity: 0.72, depthWrite: false });
+  frame.position.set(entity.x, y, entity.z - width * 0.42);
+  fill.position.set(entity.x - width * 0.5 + (width * hpRatio) * 0.5, y + 0.02, entity.z - width * 0.42);
+  frame.renderOrder = 20;
+  fill.renderOrder = 21;
+  group.add(frame, fill);
+  for (const offset of [-0.25, 0, 0.25]) {
+    const tick = addBox(group, 0.035, 0.2, 0.27, entity.x + width * offset, y + 0.04, entity.z - width * 0.42, tickMaterial.clone());
+    tick.renderOrder = 22;
+  }
+  group.userData.overlayLabel = `${def?.label ?? "建筑"} HP ${entity.hp}/${maxHp}`;
+  return group;
+}
+
+function hoverHealthBarHeight(entity: Entity) {
+  if (isBuildingCatalogId(entity.defId)) return buildingVisualSpecFor(entity.defId).approximateHeight;
+  if (entity.defId !== "silt_vein") return Math.max(2.1, definitions[entity.defId].footprint * 0.65);
+  return 2.2;
 }
 
 function makeGuidanceOverlay(map: GameMap, entity: Entity) {
@@ -2408,6 +2482,19 @@ function hasBuildNetwork(snapshot: PlayerViewSnapshot, at: Vec2) {
 
 function makeBlueprintObject(defId: DefinitionId, valid: boolean) {
   const group = new THREE.Group();
+  if (USE_GRAYBOX_VISUALS) {
+    addGrayboxBuildingPlaceholder(group, defId, {
+      color: valid ? 0x55d4bb : 0xe36b57,
+      dark: valid ? 0x153f39 : 0x4c201a,
+      label: definitions[defId].label,
+      opacity: 0.48,
+      completed: true,
+    });
+    group.traverse((child) => {
+      child.renderOrder = 3;
+    });
+    return group;
+  }
   const baseColor = valid ? 0x55d4bb : 0xe36b57;
   const material = new THREE.MeshStandardMaterial({ color: baseColor, transparent: true, opacity: 0.44, roughness: 0.65, metalness: 0.08 });
   const trim = new THREE.MeshStandardMaterial({ color: 0xf6d47b, transparent: true, opacity: 0.52, roughness: 0.45 });
@@ -2445,6 +2532,10 @@ function makeEntityObject(entity: Entity, selected: boolean, assetLibrary?: Runt
   const dark = entity.playerId === 1 ? 0x153f39 : entity.playerId === 2 ? 0x4c201a : 0x374341;
   const glow = entity.playerId === 1 ? 0x9fffee : entity.playerId === 2 ? 0xffa18e : 0xd3fff7;
   if (entity.kind === "resource") {
+    if (USE_GRAYBOX_VISUALS) {
+      addGrayboxResourcePlaceholder(group);
+      return group;
+    }
     const runtimeAsset = assetLibrary?.request("terrain_silt_vein");
     group.userData.assetId = "terrain_silt_vein";
     group.userData.blenderObjectPrefix = "DA_TERRAIN_silt_vein";
@@ -2465,7 +2556,9 @@ function makeEntityObject(entity: Entity, selected: boolean, assetLibrary?: Runt
   const trim = new THREE.MeshStandardMaterial({ color: 0xf6d47b, emissive: 0x34290c, roughness: 0.45 });
   const accent = new THREE.MeshStandardMaterial({ color: glow, emissive: dark, roughness: 0.38, metalness: 0.18 });
   const shadow = new THREE.MeshStandardMaterial({ color: 0x182326, roughness: 0.9, metalness: 0.02 });
-  if (def?.kind === "building" || entity.kind === "construction") {
+  if (USE_GRAYBOX_VISUALS) {
+    addGrayboxEntityPlaceholder(group, entity, color, dark, glow);
+  } else if (def?.kind === "building" || entity.kind === "construction") {
     addBuildingModel(group, entity, material, trim, accent, shadow, assetLibrary);
   } else if (def?.kind === "unit") {
     addUnitModel(group, entity, material, trim, accent, assetLibrary);
@@ -2491,15 +2584,163 @@ function makeEntityObject(entity: Entity, selected: boolean, assetLibrary?: Runt
   if (entity.kind === "unit" || entity.kind === "building" || entity.kind === "construction") {
     addHitReactFlash(group, entity, def);
   }
-  const barWidth = Math.max(1.8, (def?.footprint ?? 2) * 0.72);
-  const visualSpec = isBuildingCatalogId(entity.defId) ? buildingVisualSpecFor(entity.defId) : undefined;
-  const barHeight = visualSpec ? visualSpec.approximateHeight + 0.35 : def?.kind === "building" || entity.kind === "construction" ? 3.2 : 2.2;
-  const barBack = new THREE.Mesh(new THREE.BoxGeometry(barWidth, 0.08, 0.12), new THREE.MeshBasicMaterial({ color: 0x111111 }));
-  const bar = new THREE.Mesh(new THREE.BoxGeometry(barWidth * hp, 0.09, 0.14), new THREE.MeshBasicMaterial({ color: hp > 0.5 ? 0x7ee787 : 0xf6d47b }));
-  barBack.position.set(0, barHeight, -barWidth * 0.5);
-  bar.position.set(-barWidth * 0.5 + (barWidth * hp) * 0.5, barHeight + 0.02, -barWidth * 0.5);
-  group.add(barBack, bar);
   return group;
+}
+
+function addGrayboxEntityPlaceholder(group: THREE.Group, entity: Entity, color: number, dark: number, glow: number) {
+  if (entity.defId === "silt_vein") return;
+  const def = definitions[entity.defId];
+  if (def.kind === "building" || entity.kind === "construction") {
+    addGrayboxBuildingPlaceholder(group, entity.defId, {
+      color,
+      dark,
+      label: `${grayboxLabelFor(entity.defId)}${entity.kind === "construction" ? "\n施工中" : ""}`,
+      completed: entity.completed,
+    });
+    return;
+  }
+  addGrayboxUnitPlaceholder(group, entity, color, dark, glow);
+}
+
+function addGrayboxBuildingPlaceholder(
+  group: THREE.Group,
+  defId: DefinitionId,
+  options: { color: number; dark: number; label: string; completed: boolean; opacity?: number },
+) {
+  const def = definitions[defId];
+  const footprint = Math.max(1, def.footprint);
+  const height = Math.max(0.72, Math.min(1.45, 0.62 + footprint * 0.16));
+  const opacity = options.opacity ?? (options.completed ? 0.92 : 0.56);
+  const baseMaterial = new THREE.MeshStandardMaterial({
+    color: options.color,
+    emissive: options.completed ? options.dark : 0x151515,
+    transparent: opacity < 1,
+    opacity,
+    roughness: 0.78,
+    metalness: 0.02,
+  });
+  const padMaterial = new THREE.MeshStandardMaterial({
+    color: options.dark,
+    transparent: true,
+    opacity: Math.min(0.86, opacity),
+    roughness: 0.95,
+  });
+  const edgeMaterial = new THREE.LineBasicMaterial({
+    color: 0xf3fbf8,
+    transparent: true,
+    opacity: Math.min(0.78, opacity + 0.12),
+  });
+  addBox(group, footprint * 0.98, 0.14, footprint * 0.98, 0, 0.08, 0, padMaterial);
+  const body = addBox(group, footprint * 0.82, height, footprint * 0.82, 0, 0.16 + height * 0.5, 0, baseMaterial);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(body.geometry), edgeMaterial);
+  edges.position.copy(body.position);
+  edges.renderOrder = 7;
+  group.add(edges);
+
+  if (!options.completed) {
+    const scaffoldMaterial = new THREE.MeshBasicMaterial({ color: 0xf6d47b, transparent: true, opacity: 0.7, depthWrite: false });
+    addBox(group, footprint * 0.92, 0.08, 0.12, 0, height + 0.34, -footprint * 0.38, scaffoldMaterial);
+    addBox(group, 0.12, 0.08, footprint * 0.92, -footprint * 0.38, height + 0.34, 0, scaffoldMaterial);
+  }
+
+  const label = makeGrayboxTextSprite(options.label, {
+    background: "#111719",
+    color: "#f6fbf8",
+    width: Math.max(3.2, footprint * 0.9),
+    height: options.label.includes("\n") ? 1.08 : 0.72,
+  });
+  label.position.set(0, height + 0.78, 0);
+  group.add(label);
+}
+
+function addGrayboxUnitPlaceholder(group: THREE.Group, entity: Entity, color: number, dark: number, glow: number) {
+  if (entity.defId === "silt_vein") return;
+  const def = definitions[entity.defId];
+  const isPersonnel = def.armor === "personnel";
+  const radius = isPersonnel ? 0.52 : Math.max(0.72, Math.min(1.22, def.footprint * 0.48));
+  const height = isPersonnel ? 0.18 : 0.28;
+  const baseMaterial = new THREE.MeshStandardMaterial({
+    color,
+    emissive: dark,
+    roughness: 0.72,
+    metalness: 0.02,
+  });
+  const rimMaterial = new THREE.MeshBasicMaterial({
+    color: glow,
+    transparent: true,
+    opacity: 0.86,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, 32), baseMaterial);
+  body.position.y = height * 0.5 + 0.06;
+  group.add(body);
+
+  const rim = new THREE.Mesh(new THREE.RingGeometry(radius * 0.82, radius, 32), rimMaterial);
+  rim.rotation.x = -Math.PI / 2;
+  rim.position.y = height + 0.08;
+  rim.renderOrder = 6;
+  group.add(rim);
+
+  const front = new THREE.Mesh(new THREE.ConeGeometry(radius * 0.34, radius * 0.78, 3), rimMaterial.clone());
+  front.rotation.x = -Math.PI / 2;
+  front.position.set(0, height + 0.13, -radius * 0.78);
+  front.renderOrder = 7;
+  group.add(front);
+
+  const label = makeGrayboxTextSprite(grayboxLabelFor(entity.defId), {
+    background: isPersonnel ? "#263536" : "#111719",
+    color: "#f6fbf8",
+    width: isPersonnel ? 2.1 : 2.55,
+    height: 0.62,
+  });
+  label.position.set(0, isPersonnel ? 0.78 : 0.92, 0);
+  group.add(label);
+}
+
+function addGrayboxResourcePlaceholder(group: THREE.Group) {
+  const material = new THREE.MeshStandardMaterial({ color: 0x9cc8bf, emissive: 0x203f3a, roughness: 0.86 });
+  const node = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 1.18, 0.34, 16), material);
+  node.position.y = 0.2;
+  group.add(node);
+  const label = makeGrayboxTextSprite(grayboxLabelFor("silt_vein"), { background: "#1e302d", color: "#e9fffb", width: 1.9, height: 0.58 });
+  label.position.set(0, 0.78, 0);
+  group.add(label);
+}
+
+function grayboxLabelFor(defId: DefinitionId | "silt_vein") {
+  if (GRAYBOX_LABELS[defId]) return GRAYBOX_LABELS[defId]!;
+  return defId === "silt_vein" ? "矿脉" : definitions[defId].label;
+}
+
+function makeGrayboxTextSprite(text: string, options: { background: string; color: string; width: number; height: number }) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 384;
+  canvas.height = text.includes("\n") ? 144 : 96;
+  const context = canvas.getContext("2d");
+  if (context) {
+    context.fillStyle = options.background;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.strokeStyle = "rgba(246, 212, 123, 0.92)";
+    context.lineWidth = 8;
+    context.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+    context.fillStyle = options.color;
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    const lines = text.split("\n");
+    context.font = lines.length > 1 ? "bold 42px sans-serif" : "bold 52px sans-serif";
+    const gap = lines.length > 1 ? 42 : 0;
+    lines.forEach((line, index) => {
+      context.fillText(line, canvas.width / 2, canvas.height / 2 + (index - (lines.length - 1) / 2) * gap);
+    });
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, depthTest: false });
+  const sprite = new THREE.Sprite(material);
+  sprite.scale.set(options.width, options.height, 1);
+  sprite.renderOrder = 20;
+  return sprite;
 }
 
 function addUnitModel(
@@ -3152,12 +3393,17 @@ function disposeGroup(group: THREE.Group) {
 
 function disposeObject(object: THREE.Object3D) {
   object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (mesh.userData.runtimeAssetClone) return;
-    if (mesh.geometry) mesh.geometry.dispose();
-    const material = mesh.material;
-    if (Array.isArray(material)) material.forEach((item) => item.dispose());
-    else if (material) material.dispose();
+    const disposable = child as THREE.Object3D & { geometry?: THREE.BufferGeometry; material?: THREE.Material | THREE.Material[] };
+    if (disposable.userData.runtimeAssetClone) return;
+    if (disposable.geometry) disposable.geometry.dispose();
+    const disposeMaterial = (material: THREE.Material) => {
+      const mapped = material as THREE.Material & { map?: THREE.Texture };
+      if (mapped.map) mapped.map.dispose();
+      material.dispose();
+    };
+    const material = disposable.material;
+    if (Array.isArray(material)) material.forEach(disposeMaterial);
+    else if (material) disposeMaterial(material);
   });
 }
 
@@ -3167,10 +3413,11 @@ function pick(runtime: Runtime, clientX: number, clientY: number, snapshot: Play
   runtime.raycaster.setFromCamera(mouse, runtime.camera);
   const entityHit = runtime.raycaster.intersectObjects(runtime.entities.children, true)[0];
   const entityId = entityHit?.object.parent?.userData.entityId ?? entityHit?.object.userData.entityId;
-  const entity = typeof entityId === "number" ? snapshot.entities.find((item) => item.id === entityId) : undefined;
   const planeHit = runtime.raycaster.intersectObject(runtime.plane)[0];
   const point = planeHit?.point ?? new THREE.Vector3(48, 0, 48);
-  return { entity, position: { x: Math.round(point.x), z: Math.round(point.z) } };
+  const position = { x: Math.round(point.x), z: Math.round(point.z) };
+  const entity = typeof entityId === "number" ? snapshot.entities.find((item) => item.id === entityId) : undefined;
+  return { entity: entityAtWorldPosition(snapshot, point) ?? entityAtScreenPosition(runtime, snapshot, clientX, clientY, point) ?? entity, position };
 }
 
 function entitiesInScreenBox(runtime: Runtime, snapshot: PlayerViewSnapshot, box: { x: number; y: number; w: number; h: number }) {
@@ -3184,4 +3431,69 @@ function entitiesInScreenBox(runtime: Runtime, snapshot: PlayerViewSnapshot, box
       return sx >= box.x && sy >= box.y && sx <= box.x + box.w && sy <= box.y + box.h;
     })
     .map((entity) => entity.id);
+}
+
+function entityAtWorldPosition(snapshot: PlayerViewSnapshot, point: THREE.Vector3) {
+  const candidates = snapshot.entities
+    .filter((entity) => entity.completed)
+    .map((entity) => ({ entity, score: pickScore(entity, point) }))
+    .filter((item) => Number.isFinite(item.score))
+    .sort((a, b) => a.score - b.score || a.entity.id - b.entity.id);
+  return candidates[0]?.entity;
+}
+
+function pickScore(entity: Entity, point: THREE.Vector3) {
+  const footprint = entity.defId === "silt_vein" ? 2 : Math.max(1, definitions[entity.defId].footprint);
+  const half = Math.max(0.62, footprint * 0.5 + (entity.kind === "unit" ? 0.22 : 0.08));
+  const dx = Math.abs(point.x - entity.x);
+  const dz = Math.abs(point.z - entity.z);
+  if (dx > half || dz > half) return Number.POSITIVE_INFINITY;
+  const kindBias = entity.kind === "unit" ? 0 : entity.kind === "building" || entity.kind === "construction" ? 0.2 : 0.4;
+  return Math.hypot(dx, dz) + kindBias;
+}
+
+function entityAtScreenPosition(runtime: Runtime, snapshot: PlayerViewSnapshot, clientX: number, clientY: number, point: THREE.Vector3) {
+  const rect = runtime.renderer.domElement.getBoundingClientRect();
+  const candidates = snapshot.entities
+    .filter((entity) => entity.completed)
+    .filter((entity) => screenPickWorldReach(entity, point))
+    .flatMap((entity) => {
+      const radius = screenPickRadius(entity);
+      const kindBias = entity.kind === "unit" ? 0 : entity.kind === "building" || entity.kind === "construction" ? 8 : 16;
+      return screenPickHeights(entity).map((height) => {
+        const projected = new THREE.Vector3(entity.x, height, entity.z).project(runtime.camera);
+        const sx = rect.left + ((projected.x + 1) / 2) * rect.width;
+        const sy = rect.top + ((-projected.y + 1) / 2) * rect.height;
+        const distancePx = Math.hypot(clientX - sx, clientY - sy);
+        return { entity, score: distancePx + kindBias, radius };
+      });
+    })
+    .filter((item) => item.score <= item.radius)
+    .sort((a, b) => a.score - b.score || a.entity.id - b.entity.id);
+  return candidates[0]?.entity;
+}
+
+function screenPickWorldReach(entity: Entity, point: THREE.Vector3) {
+  const footprint = entity.defId === "silt_vein" ? 2 : Math.max(1, definitions[entity.defId].footprint);
+  const margin = entity.kind === "building" || entity.kind === "construction" ? 1.45 : entity.kind === "resource" ? 1.1 : 1.25;
+  const half = footprint * 0.5 + margin;
+  return Math.abs(point.x - entity.x) <= half && Math.abs(point.z - entity.z) <= half;
+}
+
+function screenPickHeights(entity: Entity) {
+  if (entity.kind === "building" || entity.kind === "construction") {
+    const footprint = entity.defId === "silt_vein" ? 2 : Math.max(1, definitions[entity.defId].footprint);
+    const bodyHeight = Math.max(0.72, Math.min(1.45, 0.62 + footprint * 0.16));
+    // Graybox labels sit above the body, so use multiple anchors instead of a single ground point.
+    return [0.45, bodyHeight, bodyHeight + 0.78, bodyHeight + 1.18];
+  }
+  if (entity.kind === "resource") return [0.35, 0.78];
+  return [0.28, 0.92];
+}
+
+function screenPickRadius(entity: Entity) {
+  const footprint = entity.defId === "silt_vein" ? 2 : Math.max(1, definitions[entity.defId].footprint);
+  if (entity.kind === "building" || entity.kind === "construction") return Math.max(64, Math.min(124, footprint * 18 + 42));
+  if (entity.kind === "resource") return 58;
+  return Math.max(28, Math.min(54, footprint * 14 + 22));
 }

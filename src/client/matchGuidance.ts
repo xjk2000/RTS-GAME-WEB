@@ -6,15 +6,13 @@ export type GuidanceUpgradeId = "reinforced_permit";
 
 export type GuidanceStepId =
   | "secure_core"
+  | "build_rectifier"
   | "assign_harvest"
   | "build_power"
   | "restore_power"
   | "build_barracks"
   | "field_squad"
   | "build_dock"
-  | "build_spire"
-  | "build_tech"
-  | "research_permit"
   | "field_strike_group"
   | "destroy_enemy_core";
 
@@ -91,9 +89,16 @@ export function deriveMatchGuidance(snapshot: PlayerViewSnapshot): MatchGuidance
       progress: has("core_hub") ? "核心在线" : "核心丢失",
     },
     {
+      id: "build_rectifier",
+      label: "建造整流站",
+      detail: "开局只有主控枢纽。先建整流站接入矿线；整流站完工后会带出第一台采析机。",
+      done: has("rectifier") || queued("rectifier"),
+      progress: has("rectifier") ? "整流站已完工" : queued("rectifier") ? "施工中" : `${snapshot.resources}/${definitions.rectifier.cost} 相壤`,
+    },
+    {
       id: "assign_harvest",
       label: "让采析机采集相壤",
-      detail: "选中采析机，右键资源脉；资源需要回整流站卸载后才入账。",
+      detail: "整流站会带出采析机；确认采析机已经开始往返矿脉和整流站。",
       done: hasActiveHarvester,
       locked: !has("rectifier"),
       progress: hasActiveHarvester ? "采集链路已启动" : `${count("silt_harvester")} 台采析机待命`,
@@ -131,41 +136,15 @@ export function deriveMatchGuidance(snapshot: PlayerViewSnapshot): MatchGuidance
     {
       id: "build_dock",
       label: "建造装配坞",
-      detail: "装配坞打开巡线艇、采析机和重装路线；这是从防守转进攻的门槛。",
+      detail: "装配坞先作为灰盒兵工厂使用，负责生产侦察车、坦克和采集车。",
       done: has("assembly_dock") || queued("assembly_dock"),
       locked: !has("barracks_pod"),
       progress: has("assembly_dock") ? "装配坞已完工" : queued("assembly_dock") ? "施工中" : `${snapshot.resources}/${definitions.assembly_dock.cost} 相壤`,
     },
     {
-      id: "build_spire",
-      label: "建造望标塔",
-      detail: "望标塔提供更远指挥视野，也是高级科技建筑的前置。",
-      done: has("watch_spire") || queued("watch_spire"),
-      locked: !has("assembly_dock"),
-      progress: has("watch_spire") ? "望标塔已完工" : queued("watch_spire") ? "施工中/待放置" : `${snapshot.resources}/${definitions.watch_spire.cost} 相壤`,
-    },
-    {
-      id: "build_tech",
-      label: "建造构型所",
-      detail: "构型所打开高级装配路线，之后才能研究重构许可并生产重型拆防单位。",
-      done: has("tech_foundry") || queued("tech_foundry"),
-      locked: !has("watch_spire"),
-      progress: has("tech_foundry") ? "构型所已完工" : queued("tech_foundry") ? "施工中/待放置" : `${snapshot.resources}/${definitions.tech_foundry.cost} 相壤`,
-    },
-    {
-      id: "research_permit",
-      label: "研究重构许可",
-      detail: "在装配坞研究重构许可，解锁垒破车，让第一波进攻拥有拆建筑能力。",
-      done: Boolean(snapshot.upgrades.reinforced_permit) || queued("reinforced_permit"),
-      locked: !has("tech_foundry"),
-      progress: snapshot.upgrades.reinforced_permit ? "许可已完成" : queued("reinforced_permit") ? "研究中" : `${snapshot.resources}/900 相壤`,
-    },
-    {
       id: "field_strike_group",
       label: "组织第一波打击群",
-      detail: snapshot.upgrades.reinforced_permit
-        ? "推荐至少 4 个作战单位，混入巡线艇和垒破车后再进攻。"
-        : "推荐至少 4 个作战单位，混入巡线艇后再进攻。",
+      detail: "推荐至少 4 个作战单位：兵营补步兵，兵工厂补巡线艇或覆甲车后再进攻。",
       done: militaryCount >= 4 || hasAttackingArmy(ownCompleted),
       locked: !has("assembly_dock"),
       progress: `${Math.min(4, militaryCount)}/4 作战单位`,
@@ -240,8 +219,8 @@ function resultGuidance(snapshot: PlayerViewSnapshot): MatchGuidance {
     },
     current: step,
     focus: emptyFocus(snapshot.result === "player1" ? "点击重开可以再跑一局验证开局路径。" : "点击重开，优先跟随作战目标重建经济和产线。"),
-    completedCount: won ? 12 : 0,
-    totalCount: 12,
+    completedCount: won ? 10 : 0,
+    totalCount: 10,
     steps: [step],
   };
 }
@@ -256,6 +235,15 @@ function focusForStep(snapshot: PlayerViewSnapshot, id: GuidanceStepId): Guidanc
       productionIds: [],
       upgradeIds: [],
       actionHint: "选中主控枢纽，观察建造网络范围和基地核心位置。",
+    };
+  }
+  if (id === "build_rectifier") {
+    return {
+      entityIds: idsByDef(ownCompleted, "core_hub"),
+      blueprintIds: ["rectifier"],
+      productionIds: [],
+      upgradeIds: [],
+      actionHint: "点击高亮的整流站卡，在主控附近放置，建立第一条采集链路。",
     };
   }
   if (id === "assign_harvest") {
@@ -315,48 +303,13 @@ function focusForStep(snapshot: PlayerViewSnapshot, id: GuidanceStepId): Guidanc
       actionHint: "点击高亮的装配坞卡，放置在建造网络内进入中期。",
     };
   }
-  if (id === "build_spire") {
-    return {
-      entityIds: idsByDef(ownCompleted, "assembly_dock"),
-      blueprintIds: ["watch_spire"],
-      productionIds: [],
-      upgradeIds: [],
-      actionHint: "点击高亮的望标塔卡，完成后在基地安全位置放置。",
-    };
-  }
-  if (id === "build_tech") {
-    return {
-      entityIds: idsByDef(ownCompleted, "watch_spire"),
-      blueprintIds: ["tech_foundry"],
-      productionIds: [],
-      upgradeIds: [],
-      actionHint: "点击高亮的构型所卡，完成后放在主控内圈保护起来。",
-    };
-  }
-  if (id === "research_permit") {
-    return {
-      entityIds: idsByDef(ownCompleted, "assembly_dock"),
-      blueprintIds: [],
-      productionIds: [],
-      upgradeIds: ["reinforced_permit"],
-      actionHint:
-        snapshot.resources >= 900
-          ? "选中装配坞，点击高亮的重构许可卡，解锁垒破车。"
-          : "保护装配坞并维持采集，资源够 900 后研究重构许可。",
-    };
-  }
   if (id === "field_strike_group") {
-    const recommendedProduction: DefinitionId[] = snapshot.upgrades.reinforced_permit
-      ? ["bulwark_car", "mantle_tank", "line_skiff", "anchor_squad"]
-      : ["mantle_tank", "line_skiff", "anchor_squad"];
     return {
       entityIds: ownCompleted.filter(isCombatUnit).map((entity) => entity.id),
       blueprintIds: [],
-      productionIds: recommendedProduction,
+      productionIds: ["mantle_tank", "line_skiff", "anchor_squad"],
       upgradeIds: [],
-      actionHint: snapshot.upgrades.reinforced_permit
-        ? "继续生产作战单位；混合锚枪班、巡线艇和垒破车后准备攻击移动。"
-        : "继续生产作战单位；混合锚枪班和巡线艇后准备攻击移动。",
+      actionHint: "继续生产作战单位；兵营补锚枪班，兵工厂补巡线艇或覆甲车后准备攻击移动。",
     };
   }
   return {
@@ -369,12 +322,12 @@ function focusForStep(snapshot: PlayerViewSnapshot, id: GuidanceStepId): Guidanc
 }
 
 function derivePhase(stepId?: GuidanceStepId): GuidancePhase {
-  if (!stepId || stepId === "secure_core" || stepId === "assign_harvest") {
+  if (!stepId || stepId === "secure_core" || stepId === "build_rectifier" || stepId === "assign_harvest") {
     return {
       id: "opening",
       label: "开局阶段",
-      detail: "先稳住主控、让采析机开始回本。",
-      nextAction: "优先确认主控在线并接上采集链路。",
+      detail: "开局只有主控枢纽，先把整流站和采集链路接起来。",
+      nextAction: "优先从主控建整流站，再确认采析机开始采集。",
       recommendedBlueprintIds: ["core_hub", "rectifier"],
     };
   }
@@ -387,13 +340,13 @@ function derivePhase(stepId?: GuidanceStepId): GuidancePhase {
       recommendedBlueprintIds: ["power_array", "barracks_pod", "rectifier"],
     };
   }
-  if (stepId === "field_squad" || stepId === "build_dock" || stepId === "build_spire" || stepId === "build_tech" || stepId === "research_permit") {
+  if (stepId === "field_squad" || stepId === "build_dock") {
     return {
       id: "production",
       label: "产兵阶段",
-      detail: stepId === "research_permit" || stepId === "build_tech" ? "接上指挥和高级科技，准备真正拆建筑。" : "开始把经济转成兵力和中期机动。",
-      nextAction: stepId === "research_permit" ? "研究重构许可，解锁垒破车。" : stepId === "build_spire" ? "建造望标塔，打开高级科技前置。" : stepId === "build_tech" ? "建造构型所，准备研究许可。" : "把营备舱和装配坞连成稳定产线。",
-      recommendedBlueprintIds: ["barracks_pod", "assembly_dock", "watch_spire", "tech_foundry", "power_array"],
+      detail: "开始把经济转成步兵、车辆和坦克。",
+      nextAction: "把营备舱和装配坞连成稳定产线。",
+      recommendedBlueprintIds: ["barracks_pod", "assembly_dock", "power_array"],
     };
   }
   if (stepId === "field_strike_group") {

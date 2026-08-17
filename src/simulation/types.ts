@@ -37,6 +37,8 @@ export type CommandKind =
   | "enqueueUpgrade"
   | "cancelUpgrade"
   | "setRallyPoint"
+  | "repairBuilding"
+  | "sellBuilding"
   | "surrender";
 
 export type ResultCode =
@@ -68,6 +70,8 @@ export type Command =
   | { kind: "enqueueUpgrade"; producerId: EntityId; upgradeId: "reinforced_permit" }
   | { kind: "cancelUpgrade"; producerId: EntityId; queueIndex?: number }
   | { kind: "setRallyPoint"; producerId: EntityId; target: Vec2 }
+  | { kind: "repairBuilding"; targetId: EntityId }
+  | { kind: "sellBuilding"; targetId: EntityId }
   | { kind: "surrender"; playerId: PlayerId };
 
 export type CommandEnvelope = {
@@ -250,6 +254,8 @@ export type CommandReplay = {
   schemaVersion: 1;
   simulationVersion: string;
   seed: number;
+  randomizeStarts?: boolean;
+  startingBase?: "full" | "coreOnly";
   tickRate: number;
   finalTick: number;
   finalResult: MatchResult;
