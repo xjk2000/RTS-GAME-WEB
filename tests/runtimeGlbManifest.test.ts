@@ -22,6 +22,8 @@ describe("runtime GLB manifest", () => {
     expect(buildingAssets.filter((asset) => asset.availability === "missing-source").map((asset) => asset.definitionId)).toEqual([
       "watch_spire",
       "tech_foundry",
+      "flak_tower",
+      "missile_tower",
     ]);
 
     const coreHub = prototypeRuntimeGlbManifest.assets.find((asset) => asset.definitionId === "core_hub");
@@ -94,6 +96,8 @@ describe("runtime GLB manifest", () => {
     expect(unitAssets.filter((asset) => asset.availability === "missing-source").map((asset) => asset.definitionId)).toEqual([
       "vector_team",
       "mantle_tank",
+      "sky_lancer",
+      "tide_cutter",
     ]);
 
     for (const id of unitVisualSpecOrder) {

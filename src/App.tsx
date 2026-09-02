@@ -1,7 +1,11 @@
-import { BadgeDollarSign, BookOpen, CircleStop, Crosshair, Hammer, Home, Move, Play, Power, RotateCcw, Shield, SlidersHorizontal, Swords, Volume2, VolumeX, Wrench, X, Zap } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BadgeDollarSign, BookOpen, CircleStop, Crosshair, Hammer, Home, Map as MapIcon, Move, Play, Power, RotateCcw, Shield, SlidersHorizontal, Swords, Volume2, VolumeX, Wrench, X, Zap } from "lucide-react";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { definitions, weapons } from "./simulation/content";
+import { aiDifficultyDescriptions, aiDifficultyLabels, aiDifficultyOrder, isAiDifficultyId } from "./simulation/aiDifficulty";
+import { factions } from "./simulation/factions";
 import { hashWorld } from "./simulation/hash";
+import { mapVariantForSeed } from "./simulation/map";
+import { isMatchModeId, matchModeLabels, matchModeOrder } from "./simulation/modes";
 import { createAlertPreviewSimulation } from "./simulation/scenarios/alertPreviewScenario";
 import { createBuildingGallerySimulation } from "./simulation/scenarios/buildingGalleryScenario";
 import { createCombatPreviewSimulation } from "./simulation/scenarios/combatPreviewScenario";
@@ -15,7 +19,8 @@ import { createTrafficPriorityPreviewSimulation } from "./simulation/scenarios/t
 import { createUnitReadabilityPreviewSimulation } from "./simulation/scenarios/unitReadabilityPreviewScenario";
 import { createVictoryPreviewSimulation } from "./simulation/scenarios/victoryPreviewScenario";
 import { createSimulation, getSelectedSummary, type SimulationHost } from "./simulation/world";
-import { TICKS_PER_SECOND, type Command, type DefinitionId, type Entity, type EntityId, type MatchResult, type PlayerViewSnapshot, type SimEvent, type Vec2 } from "./simulation/types";
+import { TICKS_PER_SECOND, type AiDifficulty, type Command, type DefinitionId, type Entity, type EntityId, type MatchModeId, type MatchResult, type PlayerViewSnapshot, type SimEvent, type StartingArmySize, type UpgradeId, type Vec2 } from "./simulation/types";
+import { technologies, technologyOrder } from "./simulation/technology";
 import {
   audioCuesForEvents,
   audioCuesForSnapshotState,
@@ -46,49 +51,72 @@ const ThreeBattlefield = lazy(async () => {
   return { default: module.ThreeBattlefield };
 });
 
-const SHOW_ADVANCED_TECH = false;
+const SHOW_ADVANCED_TECH = true;
 const buildingBlueprints = buildingCatalogOrder;
 type BuildingBlueprintId = BuildingCatalogId;
+const commandPages = [
+  { id: "buildings", label: "普通建筑" },
+  { id: "defense", label: "防御" },
+  { id: "units", label: "兵车船" },
+] as const;
+type CommandPageId = (typeof commandPages)[number]["id"];
 const buildingGroups = [
   { id: "base", label: "建筑", ids: ["rectifier", "power_array", "relay_pylon"] as const },
-  { id: "defense", label: "防御", ids: ["cutoff_tower"] as const },
+  { id: "defense", label: "防御", ids: ["cutoff_tower", "flak_tower", "missile_tower"] as const },
   { id: "infantry", label: "兵营", ids: ["barracks_pod"] as const },
   { id: "vehicles", label: "兵工厂", ids: ["assembly_dock"] as const },
   ...(SHOW_ADVANCED_TECH ? [{ id: "tech", label: "科技/升级", ids: ["watch_spire", "tech_foundry"] as const }] : []),
 ] as const;
 
 const productionGroups = [
-  { id: "infantry", label: "兵营：造兵", ids: ["vector_team", "anchor_squad"] as const },
-  { id: "vehicles", label: "兵工厂：造车/坦克", ids: SHOW_ADVANCED_TECH ? (["line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const) : (["line_skiff", "mantle_tank", "silt_harvester"] as const) },
+  { id: "infantry", label: "兵营：步兵/军犬/高级", ids: ["vector_team", "anchor_squad", "military_dog", "magnetic_soldier", "machine_gunner", "missile_trooper"] as const },
+  { id: "vehicles", label: "兵工厂：陆战/空军/水面", ids: SHOW_ADVANCED_TECH ? (["line_skiff", "mantle_tank", "bulwark_car", "sky_lancer", "tide_cutter", "silt_harvester"] as const) : (["line_skiff", "mantle_tank", "sky_lancer", "tide_cutter", "silt_harvester"] as const) },
 ] as const;
 const productionSourceGroups = [
   { id: "barracks_pod", label: "兵营队列" },
   { id: "assembly_dock", label: "兵工厂队列" },
+  { id: "tech_foundry", label: "构型所研究队列" },
 ] as const;
 type ProductionSourceId = (typeof productionSourceGroups)[number]["id"];
 
-const productionButtons = ["vector_team", "anchor_squad", "line_skiff", "mantle_tank", "bulwark_car", "silt_harvester"] as const;
+const productionButtons = ["vector_team", "anchor_squad", "military_dog", "magnetic_soldier", "machine_gunner", "missile_trooper", "line_skiff", "mantle_tank", "bulwark_car", "sky_lancer", "tide_cutter", "silt_harvester"] as const;
 type ProductionUnitId = (typeof productionButtons)[number];
 
 const productionMeta: Record<ProductionUnitId, { role: string; counter: string; source: BuildingBlueprintId; icon: string }> = {
   vector_team: { role: "基础步兵", counter: "兵营生产", source: "barracks_pod", icon: "personnel" },
   anchor_squad: { role: "反装甲步兵", counter: "兵营生产", source: "barracks_pod", icon: "personnel" },
+  military_dog: { role: "近战扑杀", counter: "一口击杀人员", source: "barracks_pod", icon: "personnel" },
+  magnetic_soldier: { role: "反装甲/控场", counter: "雷达后解锁", source: "barracks_pod", icon: "personnel" },
+  machine_gunner: { role: "人员压制", counter: "雷达后解锁", source: "barracks_pod", icon: "personnel" },
+  missile_trooper: { role: "反装甲/防空", counter: "雷达后解锁", source: "barracks_pod", icon: "personnel" },
   line_skiff: { role: "侦察车", counter: "兵工厂生产", source: "assembly_dock", icon: "skiff" },
   mantle_tank: { role: "坦克", counter: "兵工厂生产", source: "assembly_dock", icon: "tank" },
   bulwark_car: { role: "重装拆防", counter: "克巡线艇/建筑", source: "assembly_dock", icon: "bulwark" },
+  sky_lancer: { role: "空中截击", counter: "空军/骚扰", source: "assembly_dock", icon: "air" },
+  tide_cutter: { role: "潮汐炮艇", counter: "地面/舰艇", source: "assembly_dock", icon: "skiff" },
   silt_harvester: { role: "采集车", counter: "兵工厂生产", source: "assembly_dock", icon: "harvester" },
 };
 
 export function App() {
-  const simRef = useRef<SimulationHost>(createAppSimulation(newSkirmishSeed()));
+  const initialMode = matchModeFromLocation();
+  const initialDifficulty = aiDifficultyFromLocation();
+  const initialStartingArmy = startingArmyFromLocation();
+  const simRef = useRef<SimulationHost>(createAppSimulation(newSkirmishSeed(), initialMode, initialDifficulty, initialStartingArmy));
   const audioEngineRef = useRef<ProceduralAudioEngine | null>(null);
   if (!audioEngineRef.current) audioEngineRef.current = new ProceduralAudioEngine();
   const [snapshot, setSnapshot] = useState<PlayerViewSnapshot>(() => simRef.current.snapshot(1));
   const [selectedIds, setSelectedIds] = useState<EntityId[]>(() => initialSelectedIds(simRef.current.snapshot(1)));
   const [blueprint, setBlueprint] = useState<DefinitionId | null>(null);
+  const [commandPage, setCommandPage] = useState<CommandPageId>("buildings");
   const [commandMode, setCommandMode] = useState<"normal" | "attackMove">("normal");
   const [controlGroups, setControlGroups] = useState<Record<string, EntityId[]>>({});
-  const [paused, setPaused] = useState(() => isInitialPaused());
+  const [started, setStarted] = useState(() => isScenarioMode());
+  const [matchMode, setMatchMode] = useState<MatchModeId>(initialMode);
+  const [aiDifficulty, setAiDifficulty] = useState<AiDifficulty>(initialDifficulty);
+  const [startingArmySize, setStartingArmySize] = useState<StartingArmySize>(initialStartingArmy);
+  const [paused, setPaused] = useState(() => !isScenarioMode() || isInitialPaused());
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [battlefieldRevision, setBattlefieldRevision] = useState(0);
   const [gameSpeed, setGameSpeed] = useState(1);
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => loadAudioSettings());
   const [audioPanelOpen, setAudioPanelOpen] = useState(false);
@@ -97,6 +125,7 @@ export function App() {
   const selectedRef = useRef<EntityId[]>([]);
   const processedAudioEventsRef = useRef<Set<string>>(new Set());
   const previousAudioStateRef = useRef<{ result?: MatchResult; lowPower: boolean }>({ result: snapshot.result, lowPower: snapshot.powerDemand > snapshot.powerSupply });
+  const runtimeErrorRef = useRef(false);
 
   selectedRef.current = selectedIds;
 
@@ -110,6 +139,39 @@ export function App() {
     audioEngineRef.current?.play(cue);
   }, []);
 
+  const handleRuntimeError = useCallback((error: unknown) => {
+    if (runtimeErrorRef.current) return;
+    runtimeErrorRef.current = true;
+    setPaused(true);
+    setRuntimeError(runtimeErrorMessage(error));
+  }, []);
+
+  const startGame = useCallback((mode: MatchModeId, difficulty: AiDifficulty, armySize: StartingArmySize) => {
+    simRef.current = createAppSimulation(newSkirmishSeed(), mode, difficulty, armySize);
+    setSnapshot(simRef.current.snapshot(1));
+    setSelectedIds([]);
+    setBlueprint(null);
+    setCommandPage("buildings");
+    setCommandMode("normal");
+    setControlGroups({});
+    processedAudioEventsRef.current.clear();
+    previousAudioStateRef.current = { result: "running", lowPower: false };
+    runtimeErrorRef.current = false;
+    setRuntimeError(null);
+    setMatchMode(mode);
+    setAiDifficulty(difficulty);
+    setStartingArmySize(armySize);
+    setStarted(true);
+    setPaused(false);
+    void requestAudio();
+  }, [requestAudio]);
+
+  const recoverBattlefield = useCallback(() => {
+    runtimeErrorRef.current = false;
+    setRuntimeError(null);
+    setBattlefieldRevision((revision) => revision + 1);
+  }, []);
+
   useEffect(() => {
     audioEngineRef.current?.setSettings(audioSettings);
     saveAudioSettings(audioSettings);
@@ -118,6 +180,22 @@ export function App() {
       return current === "muted" ? "locked" : current;
     });
   }, [audioSettings]);
+
+  useEffect(() => {
+    const onWindowError = (event: ErrorEvent) => {
+      if (event.message === "ResizeObserver loop completed with undelivered notifications.") return;
+      handleRuntimeError(event.error ?? event.message);
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      handleRuntimeError(event.reason);
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, [handleRuntimeError]);
 
   useEffect(() => {
     let raf = 0;
@@ -129,24 +207,28 @@ export function App() {
     const loop = (now: number) => {
       const delta = Math.min(250, now - previous);
       previous = now;
-      if (!paused) {
-        accumulator += delta * gameSpeed;
-        let steps = 0;
-        while (accumulator >= fixedMs && steps < 4) {
-          simRef.current.step();
-          accumulator -= fixedMs;
-          steps += 1;
-        }
-        if (steps > 0 && now - lastSnapshotAt >= snapshotFrameMs) {
-          lastSnapshotAt = now;
-          setSnapshot(simRef.current.snapshot(1));
+      if (started && !paused && !runtimeErrorRef.current) {
+        try {
+          accumulator += delta * gameSpeed;
+          let steps = 0;
+          while (accumulator >= fixedMs && steps < 4) {
+            simRef.current.step();
+            accumulator -= fixedMs;
+            steps += 1;
+          }
+          if (steps > 0 && now - lastSnapshotAt >= snapshotFrameMs) {
+            lastSnapshotAt = now;
+            setSnapshot(simRef.current.snapshot(1));
+          }
+        } catch (error) {
+          handleRuntimeError(error);
         }
       }
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [gameSpeed, paused]);
+  }, [gameSpeed, handleRuntimeError, paused, started]);
 
   const selectedSummary = useMemo(() => getSelectedSummary(snapshot, selectedIds), [snapshot, selectedIds]);
 
@@ -157,15 +239,20 @@ export function App() {
 
   const restart = useCallback(() => {
     void requestAudio();
-    simRef.current = createAppSimulation(newSkirmishSeed());
+    simRef.current = createAppSimulation(newSkirmishSeed(), matchMode, aiDifficulty, startingArmySize);
     setSelectedIds([]);
     setBlueprint(null);
+    setCommandPage("buildings");
     setCommandMode("normal");
     setControlGroups({});
     processedAudioEventsRef.current.clear();
     previousAudioStateRef.current = { result: "running", lowPower: false };
+    runtimeErrorRef.current = false;
+    setRuntimeError(null);
+    setStarted(true);
+    setPaused(false);
     setSnapshot(simRef.current.snapshot(1));
-  }, [requestAudio]);
+  }, [aiDifficulty, matchMode, requestAudio, startingArmySize]);
   const restartPlayableSkirmish = useCallback(() => {
     if (globalThis.location?.search.includes("scenario=")) {
       globalThis.history.replaceState(null, "", globalThis.location.pathname);
@@ -240,7 +327,7 @@ export function App() {
       if (selectedIds.length === 0) return;
       const selectedProducer = snapshot.entities.find((item) => selectedIds.includes(item.id) && isProducer(item));
       const selectedUnitIds = snapshot.entities.filter((item) => selectedIds.includes(item.id) && item.playerId === 1 && item.kind === "unit").map((item) => item.id);
-      if (entity?.playerId === 2) {
+      if (entity && entity.playerId !== 0 && entity.playerId !== 1) {
         enqueue({ kind: "attackEntity", entityIds: selectedIds, targetId: entity.id });
       } else if (entity?.kind === "resource") {
         enqueue({ kind: "gather", entityIds: selectedIds, targetId: entity.id });
@@ -269,8 +356,12 @@ export function App() {
     firstSelected && firstSelected.playerId === 1 && firstSelected.kind === "building" && firstSelected.defId !== "silt_vein" ? firstSelected : undefined;
   const selectedOwnBuildingDef = selectedOwnBuilding ? definitions[selectedOwnBuilding.defId as DefinitionId] : undefined;
   const buildingCards = buildingBlueprints.map((id) => ({ id, status: blueprintStatus(snapshot, id) }));
+  const pendingBuildingPlacements = buildingBlueprints
+    .map((id) => ({ id, count: snapshot.pendingPlacements?.[id] ?? 0 }))
+    .filter((item) => item.count > 0);
   const productionCards = productionButtons.map((id) => ({ id, status: productionStatus(snapshot, id, selectedIds) }));
-  const upgradeStatus = reinforcedPermitStatus(snapshot, selectedIds);
+  const upgradeCards = technologyOrder.map((id) => ({ id, status: technologyStatus(snapshot, id, selectedIds) }));
+  const visibleBuildingGroups = buildingGroups.filter((group) => (commandPage === "defense" ? group.id === "defense" : group.id !== "defense"));
   const selectedBuildingProfile = firstSelected ? buildingCatalogFor(firstSelected.defId) : undefined;
   const selectedBuildingStateProfile = firstSelected ? deriveBuildingStateProfile(snapshot, firstSelected) : undefined;
   const selectedUnitProfiles = useMemo(() => selectedUnitReadability(snapshot, selectedIds), [snapshot, selectedIds]);
@@ -303,33 +394,54 @@ export function App() {
 
   return (
     <main className={buildingManualOpen ? "app-shell manual-open" : "app-shell"} data-testid="app-shell">
-      <Suspense
-        fallback={
-          <div className="battlefield battlefield-loading" data-testid="battlefield-loading" aria-busy="true">
-            <span>战场载入中</span>
-          </div>
-        }
-      >
-        <ThreeBattlefield
-          map={simRef.current.world.map}
-          snapshot={snapshot}
-          selectedIds={selectedIds}
-          blueprint={blueprint}
-          guidanceFocus={matchGuidance.focus}
-          feedback={{ reducedFlash: audioSettings.reducedFlash, cameraShake: audioSettings.cameraShake }}
-          onWorldClick={handleWorldClick}
-          onBoxSelect={handleBoxSelect}
+      <BattlefieldErrorBoundary key={battlefieldRevision} onRetry={recoverBattlefield}>
+        <Suspense
+          fallback={
+            <div className="battlefield battlefield-loading" data-testid="battlefield-loading" aria-busy="true">
+              <span>战场载入中</span>
+            </div>
+          }
+        >
+          <ThreeBattlefield
+            map={simRef.current.world.map}
+            snapshot={snapshot}
+            selectedIds={selectedIds}
+            blueprint={blueprint}
+            guidanceFocus={matchGuidance.focus}
+            feedback={{ reducedFlash: audioSettings.reducedFlash, cameraShake: audioSettings.cameraShake }}
+            onWorldClick={handleWorldClick}
+            onBoxSelect={handleBoxSelect}
+            onRenderError={handleRuntimeError}
+          />
+        </Suspense>
+      </BattlefieldErrorBoundary>
+
+      {!started ? (
+        <StartScreen
+          mode={matchMode}
+          difficulty={aiDifficulty}
+          startingArmySize={startingArmySize}
+          onModeChange={setMatchMode}
+          onDifficultyChange={setAiDifficulty}
+          onStartingArmyChange={setStartingArmySize}
+          onStart={() => startGame(matchMode, aiDifficulty, startingArmySize)}
         />
-      </Suspense>
+      ) : null}
+      {runtimeError ? <RuntimeFaultPanel message={runtimeError} onRestart={restart} onRecover={recoverBattlefield} /> : null}
 
       <header className="top-hud" data-testid="top-hud">
         <div className="brand-lockup">
           <span className="mark">DA</span>
           <div>
             <h1>暮环协议</h1>
-            <p>本地人机 1v1 垂直切片</p>
+            <p>
+              本地人机 · {matchModeLabels[snapshot.matchMode ?? matchMode]} · AI {aiDifficultyLabels[snapshot.aiDifficulty ?? aiDifficulty]}
+            </p>
           </div>
         </div>
+        <MatchRoster players={snapshot.players} />
+        <StatusPill icon={<Home size={15} />} label="阵营" value={factions[snapshot.factionId ?? "dawn_union"].shortLabel} />
+        <StatusPill icon={<MapIcon size={15} />} label="地图" value={mapVariantLabel(snapshot.mapId)} />
         <StatusPill icon={<Zap size={15} />} label="相壤" value={snapshot.resources.toString()} />
         <StatusPill
           icon={<Power size={15} />}
@@ -412,7 +524,7 @@ export function App() {
               checked={audioSettings.cameraShake}
               onChange={(event) => setAudioSettings((current) => ({ ...current, cameraShake: event.target.checked }))}
             />
-            受击镜头震动
+            超级武器镜头震动
           </label>
           <div className="audio-actions">
             <button
@@ -556,12 +668,73 @@ export function App() {
             </span>
           ))}
         </div>
+        {Boolean(snapshot.buildingQueue?.length || pendingBuildingPlacements.length) ? (
+          <div className="queue-strip building-queue-strip" data-testid="building-queue">
+            {snapshot.buildingQueue?.map((item, index) => (
+              <span key={`building-${item.id}-${index}`}>
+                <span className="queue-item-copy">
+                  建造 · {queueItemLabel(item.id)}
+                  <small>
+                    {queueItemProgress(item)}% · {queueItemEta(item)}
+                  </small>
+                </span>
+                <button
+                  type="button"
+                  className="queue-cancel-item"
+                  title={`取消建造${queueItemLabel(item.id)}并退还部分费用`}
+                  aria-label={`取消建造${queueItemLabel(item.id)}并退还部分费用`}
+                  data-testid={`cancel-building-${index}`}
+                  onClick={() => enqueue({ kind: "cancelBuilding", playerId: 1, queueIndex: index })}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+            {pendingBuildingPlacements.map(({ id, count }) => (
+              <span key={`pending-building-${id}`}>
+                <span className="queue-item-copy">
+                  待放置 · {definitions[id].label} ×{count}
+                  <small>完成 · 全额退款</small>
+                </span>
+                <button
+                  type="button"
+                  className="queue-cancel-item"
+                  title={`取消待放置${definitions[id].label}并全额退款`}
+                  aria-label={`取消待放置${definitions[id].label}并全额退款`}
+                  data-testid={`cancel-pending-building-${id}`}
+                  onClick={() => enqueue({ kind: "cancelBuilding", playerId: 1, buildingId: id })}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
         {firstSelected?.queue.length ? (
           <div className="queue-strip">
             {firstSelected.queue.slice(0, 3).map((item, index) => (
               <span key={`${item.id}-${index}`}>
-                {item.id === "reinforced_permit" ? "重构许可" : definitions[item.id].label}
-                <small>{Math.round(((item.totalTicks - item.remainingTicks) / item.totalTicks) * 100)}%</small>
+                <span className="queue-item-copy">
+                  {queueItemLabel(item.id)}
+                  <small>
+                    {queueItemProgress(item)}% · {queueItemEta(item)}
+                  </small>
+                </span>
+                <button
+                  type="button"
+                  className="queue-cancel-item"
+                  title={`取消${queueItemLabel(item.id)}`}
+                  aria-label={`取消${queueItemLabel(item.id)}`}
+                  onClick={() => {
+                    enqueue({
+                      kind: item.kind === "upgrade" ? "cancelUpgrade" : "cancelProduction",
+                      producerId: firstSelected.id,
+                      queueIndex: index,
+                    });
+                  }}
+                >
+                  <X size={12} />
+                </button>
               </span>
             ))}
           </div>
@@ -591,12 +764,34 @@ export function App() {
       </section>
 
       <aside className="command-drawer" data-testid="command-drawer" aria-label="建造与生产侧栏">
-        <div className="drawer-group blueprint-grid">
-          <div className="drawer-label">
-            <Home size={15} />
-            建造侧栏
-          </div>
-          {buildingGroups.map((group) => (
+        <nav className="command-page-tabs" data-testid="command-page-tabs" role="tablist" aria-label="建造与生产分类">
+          {commandPages.map((page) => (
+            <button
+              key={page.id}
+              type="button"
+              role="tab"
+              aria-selected={commandPage === page.id}
+              aria-controls={`command-page-${page.id}`}
+              data-testid={`command-page-${page.id}`}
+              className={commandPage === page.id ? "command-page-tab active" : "command-page-tab"}
+              onClick={() => {
+                setCommandPage(page.id);
+                setBlueprint(null);
+              }}
+            >
+              {page.id === "buildings" ? <Home size={14} /> : page.id === "defense" ? <Shield size={14} /> : <Hammer size={14} />}
+              <span>{page.label}</span>
+            </button>
+          ))}
+        </nav>
+
+        {commandPage !== "units" ? (
+          <div id={`command-page-${commandPage}`} className="drawer-group blueprint-grid" role="tabpanel" aria-label={commandPage === "defense" ? "防御建筑" : "普通建筑"}>
+            <div className="drawer-label">
+              <Home size={15} />
+              {commandPage === "defense" ? "防御建筑" : "普通建筑"}
+            </div>
+          {visibleBuildingGroups.map((group) => (
             <section key={group.id} className="side-category">
               <div className="side-category-label">{group.label}</div>
               {group.ids.map((id) => {
@@ -637,11 +832,60 @@ export function App() {
               })}
             </section>
           ))}
-        </div>
-        <div className="drawer-group production-grid">
+          {commandPage === "buildings" && SHOW_ADVANCED_TECH ? (
+            <section className="side-category upgrade-category">
+              <div className="side-category-label">科技升级</div>
+              {upgradeCards.map(({ id, status }) => {
+                const technology = technologies[id];
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`upgrade-card-${id}`}
+                    className={["production-card", "upgrade", status.kind, status.selectedSource ? "selected-source" : "", matchGuidance.focus.upgradeIds.includes(id) ? "guided" : ""]
+                      .filter(Boolean)
+                      .join(" ")}
+                    disabled={status.disabled}
+                    title={status.reason}
+                    onClick={() => {
+                      if (!status.disabled) enqueueUpgradeForSelection(id, producers, selectedIds, enqueue);
+                    }}
+                  >
+                    <span className="production-glyph permit" aria-hidden="true">
+                      <span />
+                    </span>
+                    <span className="production-copy">
+                      <span className="production-name">{technology.label}</span>
+                      <span className="production-role">{technology.branch}</span>
+                      <span className="production-tags">
+                        <small>构型所</small>
+                        <small>{Math.round(technology.researchTicks / TICKS_PER_SECOND)}s</small>
+                        {technology.upgradePrerequisites?.map((prerequisite) => (
+                          <small key={prerequisite}>前置:{technologies[prerequisite].label}</small>
+                        ))}
+                        {technology.unlocks.map((unlock) => (
+                          <small key={unlock}>{unlock}</small>
+                        ))}
+                      </span>
+                    </span>
+                    <span className="production-side">
+                      <strong>{technology.cost}</strong>
+                      <em>研究</em>
+                      <em>{status.label}</em>
+                    </span>
+                  </button>
+                );
+              })}
+            </section>
+          ) : null}
+          </div>
+        ) : null}
+
+        {commandPage === "units" ? (
+        <div id="command-page-units" className="drawer-group production-grid" role="tabpanel" aria-label="兵车船生产">
           <div className="drawer-label">
             <Hammer size={15} />
-            生产
+            兵车船生产
           </div>
           {productionGroups.map((group) => (
             <section key={group.id} className="side-category">
@@ -684,44 +928,6 @@ export function App() {
               })}
             </section>
           ))}
-          {SHOW_ADVANCED_TECH ? (
-            <button
-              type="button"
-              data-testid="upgrade-card-reinforced_permit"
-              className={[
-                "production-card",
-                "upgrade",
-                upgradeStatus.kind,
-                upgradeStatus.selectedSource ? "selected-source" : "",
-                matchGuidance.focus.upgradeIds.includes("reinforced_permit") ? "guided" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
-              disabled={upgradeStatus.disabled}
-              title={upgradeStatus.reason}
-              onClick={() => {
-                if (!upgradeStatus.disabled) enqueueUpgradeForSelection(producers, selectedIds, enqueue);
-              }}
-            >
-              <span className="production-glyph permit" aria-hidden="true">
-                <span />
-              </span>
-              <span className="production-copy">
-                <span className="production-name">重构许可</span>
-                <span className="production-role">解锁重装生产</span>
-                <span className="production-tags">
-                  <small>装配坞</small>
-                  <small>45s</small>
-                  <small>解锁垒破车</small>
-                </span>
-              </span>
-              <span className="production-side">
-                <strong>900</strong>
-                <em>升级</em>
-                <em>{upgradeStatus.label}</em>
-              </span>
-            </button>
-          ) : null}
           <div className="producer-queues" data-testid="producer-queues">
             {producerQueueGroups.map((group) =>
               group.producers.length > 0 ? (
@@ -731,35 +937,52 @@ export function App() {
                     <small>{producerSpeedText(group.producers.length)}</small>
                   </div>
                   {group.producers.map((producer, index) => (
-                    <button
-                      type="button"
+                    <div
                       key={producer.id}
                       className={["producer-queue-row", selectedIds.includes(producer.id) ? "selected" : ""].filter(Boolean).join(" ")}
-                      onClick={() => setSelectedIds([producer.id])}
-                      title="点击选中该产线"
                     >
-                      <span className="producer-queue-name">
-                        {definitions[producer.defId as ProductionSourceId].label} #{index + 1}
-                      </span>
+                      <button type="button" className="producer-queue-select" onClick={() => setSelectedIds([producer.id])} title="点击选中该产线">
+                        <span className="producer-queue-name">
+                          {definitions[producer.defId as ProductionSourceId].label} #{index + 1}
+                        </span>
+                      </button>
                       <span className="producer-queue-items">
                         {producer.queue.length > 0 ? (
                           producer.queue.slice(0, 5).map((item, queueIndex) => (
-                            <small key={`${item.id}-${queueIndex}`}>
-                              {queueItemLabel(item.id)}
-                              {queueIndex === 0 ? ` ${queueItemProgress(item)}%` : ""}
-                            </small>
+                            <span key={`${item.id}-${queueIndex}`} className="producer-queue-item">
+                              <small>
+                                {queueItemLabel(item.id)}
+                                {queueIndex === 0 ? ` ${queueItemProgress(item)}% · ${queueItemEta(item)}` : ""}
+                              </small>
+                              <button
+                                type="button"
+                                className="producer-queue-cancel"
+                                title={`取消${queueItemLabel(item.id)}`}
+                                aria-label={`取消${queueItemLabel(item.id)}`}
+                                onClick={() => {
+                                  enqueue({
+                                    kind: item.kind === "upgrade" ? "cancelUpgrade" : "cancelProduction",
+                                    producerId: producer.id,
+                                    queueIndex,
+                                  });
+                                }}
+                              >
+                                <X size={10} />
+                              </button>
+                            </span>
                           ))
                         ) : (
                           <small>队列为空</small>
                         )}
                       </span>
-                    </button>
+                    </div>
                   ))}
                 </section>
               ) : null,
             )}
           </div>
         </div>
+        ) : null}
       </aside>
     </main>
   );
@@ -769,7 +992,7 @@ function audioEventKey(event: SimEvent) {
   return `${event.tick}:${event.ordinal}:${event.kind}:${event.sourceId ?? "-"}:${event.targetId ?? "-"}:${event.resultCode}:${event.value ?? "-"}`;
 }
 
-function createAppSimulation(seed?: number) {
+function createAppSimulation(seed?: number, requestedMode?: MatchModeId, requestedDifficulty?: AiDifficulty, requestedStartingArmy?: StartingArmySize) {
   if (globalThis.location?.search.includes("scenario=building-gallery")) {
     return createBuildingGallerySimulation();
   }
@@ -806,11 +1029,43 @@ function createAppSimulation(seed?: number) {
   if (globalThis.location?.search.includes("scenario=victory-preview")) {
     return createVictoryPreviewSimulation();
   }
-  return createSimulation(seed, { randomizeStarts: true, startingBase: "coreOnly" });
+  const matchSeed = seed ?? newSkirmishSeed();
+  const mode = requestedMode ?? matchModeFromLocation();
+  const difficulty = requestedDifficulty ?? aiDifficultyFromLocation();
+  const startingArmySize = requestedStartingArmy ?? startingArmyFromLocation();
+  return createSimulation(matchSeed, {
+    randomizeStarts: true,
+    startingBase: "coreOnly",
+    mapVariant: mapVariantForSeed(matchSeed),
+    matchMode: mode,
+    aiDifficulty: difficulty,
+    startingArmySize,
+  });
 }
 
 function newSkirmishSeed() {
   return Math.floor(Date.now() % 1_000_000);
+}
+
+function mapVariantLabel(mapId?: string) {
+  if (mapId === "four_passes") return "四门隘口";
+  if (mapId === "open_basin") return "开阔盆地";
+  return "鸣溪高原";
+}
+
+function matchModeFromLocation(): MatchModeId {
+  const mode = new URLSearchParams(globalThis.location?.search ?? "").get("mode");
+  return isMatchModeId(mode) ? mode : "1v1";
+}
+
+function aiDifficultyFromLocation(): AiDifficulty {
+  const difficulty = new URLSearchParams(globalThis.location?.search ?? "").get("difficulty");
+  return isAiDifficultyId(difficulty) ? difficulty : "normal";
+}
+
+function startingArmyFromLocation(): StartingArmySize {
+  const army = Number(new URLSearchParams(globalThis.location?.search ?? "").get("army"));
+  return army === 2 || army === 4 || army === 6 ? army : 0;
 }
 
 function MatchResultPanel({ snapshot, guidance, onRestart }: { snapshot: PlayerViewSnapshot; guidance: MatchGuidance; onRestart: () => void }) {
@@ -1071,12 +1326,151 @@ function isInitialPaused() {
   return new URLSearchParams(globalThis.location?.search ?? "").get("paused") === "1";
 }
 
+function isScenarioMode() {
+  return globalThis.location?.search.includes("scenario=") ?? false;
+}
+
+function runtimeErrorMessage(error: unknown) {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error) return error;
+  return "运行时出现未知异常";
+}
+
+type BattlefieldErrorBoundaryProps = {
+  children: ReactNode;
+  onRetry: () => void;
+};
+
+type BattlefieldErrorBoundaryState = {
+  hasError: boolean;
+};
+
+class BattlefieldErrorBoundary extends Component<BattlefieldErrorBoundaryProps, BattlefieldErrorBoundaryState> {
+  state: BattlefieldErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): BattlefieldErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="battlefield battlefield-fault" data-testid="battlefield-fault">
+          <div>
+            <strong>战场渲染暂时不可用</strong>
+            <span>仿真仍可通过右侧控制恢复；可以重新挂载战场渲染器。</span>
+            <button type="button" onClick={this.props.onRetry}>
+              重新载入战场
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function StartScreen({
+  mode,
+  difficulty,
+  startingArmySize,
+  onModeChange,
+  onDifficultyChange,
+  onStartingArmyChange,
+  onStart,
+}: {
+  mode: MatchModeId;
+  difficulty: AiDifficulty;
+  startingArmySize: StartingArmySize;
+  onModeChange: (mode: MatchModeId) => void;
+  onDifficultyChange: (difficulty: AiDifficulty) => void;
+  onStartingArmyChange: (size: StartingArmySize) => void;
+  onStart: () => void;
+}) {
+  return (
+    <section className="start-screen" data-testid="start-screen" aria-label="开始游戏">
+      <div className="start-screen-panel">
+        <div className="start-kicker">LOCAL SKIRMISH / 1V1</div>
+        <h2>暮环协议</h2>
+        <p>准备进入灰盒遭遇战。双方从单一主控枢纽开始，建立经济、生产部队并摧毁敌方核心。</p>
+        <label className="match-mode-picker">
+          <span>遭遇战模式</span>
+          <select value={mode} data-testid="match-mode-select" onChange={(event) => onModeChange(event.target.value as MatchModeId)}>
+            {matchModeOrder.map((modeId) => (
+              <option key={modeId} value={modeId}>
+                {matchModeLabels[modeId]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="match-mode-picker">
+          <span>AI 难度</span>
+          <select value={difficulty} data-testid="ai-difficulty-select" onChange={(event) => onDifficultyChange(event.target.value as AiDifficulty)}>
+            {aiDifficultyOrder.map((difficultyId) => (
+              <option key={difficultyId} value={difficultyId}>
+                {aiDifficultyLabels[difficultyId]}
+              </option>
+            ))}
+          </select>
+          <small>{aiDifficultyDescriptions[difficulty]}</small>
+        </label>
+        <label className="match-mode-picker">
+          <span>初始部队数（双方）</span>
+          <select value={startingArmySize} data-testid="starting-army-select" onChange={(event) => onStartingArmyChange(Number(event.target.value) as StartingArmySize)}>
+            <option value={0}>0 支</option>
+            <option value={2}>2 支</option>
+            <option value={4}>4 支</option>
+            <option value={6}>6 支</option>
+          </select>
+          <small>玩家与 AI 使用相同的初始部队编制。</small>
+        </label>
+        <button type="button" className="start-game-button" data-testid="start-game-button" onClick={onStart}>
+          <Play size={17} />
+          开始游戏
+        </button>
+        <small>多颜色阵营 · 随机地图布局 · 按队伍判定胜负 · 本局种子启动后生成</small>
+      </div>
+    </section>
+  );
+}
+
+function RuntimeFaultPanel({ message, onRestart, onRecover }: { message: string; onRestart: () => void; onRecover: () => void }) {
+  return (
+    <aside className="runtime-fault-panel" data-testid="runtime-fault-panel" role="alert">
+      <strong>对局已暂停</strong>
+      <span>{message}</span>
+      <div>
+        <button type="button" onClick={onRecover}>
+          恢复战场
+        </button>
+        <button type="button" onClick={onRestart}>
+          重开一局
+        </button>
+      </div>
+    </aside>
+  );
+}
+
 function StatusPill({ icon, label, value, testId }: { icon: React.ReactNode; label: string; value: string; testId?: string }) {
   return (
     <div className="status-pill" data-testid={testId}>
       {icon}
       <span>{label}</span>
       <strong>{value}</strong>
+    </div>
+  );
+}
+
+function MatchRoster({ players }: { players?: PlayerViewSnapshot["players"] }) {
+  if (!players || players.length < 3) return null;
+  return (
+    <div className="match-roster" data-testid="match-roster" aria-label="参战队伍">
+      {players.map((player) => (
+        <span key={player.id} className={`roster-player ${player.colorId}`} title={`队伍 ${player.teamId}`}>
+          <i aria-hidden="true" />
+          {player.label}
+        </span>
+      ))}
     </div>
   );
 }
@@ -1286,9 +1680,9 @@ function enqueueProductionForSelection(
   if (producer) enqueue({ kind: "enqueueProduction", producerId: producer.id, unitId });
 }
 
-function enqueueUpgradeForSelection(producers: Entity[], selectedIds: EntityId[], enqueue: (command: Command) => void) {
-  const producer = producers.find((entity) => selectedIds.includes(entity.id) && entity.defId === "assembly_dock") ?? producers.find((entity) => entity.defId === "assembly_dock");
-  if (producer) enqueue({ kind: "enqueueUpgrade", producerId: producer.id, upgradeId: "reinforced_permit" });
+function enqueueUpgradeForSelection(upgradeId: UpgradeId, producers: Entity[], selectedIds: EntityId[], enqueue: (command: Command) => void) {
+  const producer = producers.find((entity) => selectedIds.includes(entity.id) && entity.defId === "tech_foundry") ?? producers.find((entity) => entity.defId === "tech_foundry");
+  if (producer) enqueue({ kind: "enqueueUpgrade", producerId: producer.id, upgradeId });
 }
 
 function handleBlueprintClick(
@@ -1312,7 +1706,7 @@ function canProduce(entity: Entity, id: DefinitionId) {
 
 function isProducer(entity: Entity) {
   if (entity.defId === "silt_vein") return false;
-  return Boolean(definitions[entity.defId].canProduce?.length);
+  return entity.defId === "tech_foundry" || Boolean(definitions[entity.defId].canProduce?.length);
 }
 
 function isHudEvent(event: PlayerViewSnapshot["recentEvents"][number]) {
@@ -1375,7 +1769,9 @@ function blueprintTags(id: BuildingBlueprintId) {
   const tags = [`${def.footprint}×${def.footprint}`, powerText(id), buildingCatalog[id].loop];
   if (id === "core_hub") tags.push("网络 11");
   if (id === "relay_pylon") tags.push("网络 9");
-  if (id === "cutoff_tower" && def.weaponId) tags.push(`射程 ${weapons[def.weaponId].range}`);
+  if ((id === "cutoff_tower" || id === "flak_tower" || id === "missile_tower") && def.weaponId) tags.push(`射程 ${weapons[def.weaponId].range}`);
+  if (id === "flak_tower") tags.push("只打空军");
+  if (id === "missile_tower") tags.push("地空双用");
   if (id === "rectifier") tags.push("卸载点");
   if (id === "barracks_pod") tags.push("产锚枪班");
   if (id === "assembly_dock") tags.push("产机具");
@@ -1388,12 +1784,17 @@ function buildTimeText(id: DefinitionId) {
   return `${Math.round(ticks / TICKS_PER_SECOND)}s`;
 }
 
-function queueItemLabel(id: DefinitionId | "reinforced_permit") {
-  return id === "reinforced_permit" ? "重构许可" : definitions[id].label;
+function queueItemLabel(id: DefinitionId | UpgradeId) {
+  return id in technologies ? technologies[id as UpgradeId].label : definitions[id as DefinitionId].label;
 }
 
 function queueItemProgress(item: Entity["queue"][number]) {
   return Math.round(((item.totalTicks - item.remainingTicks) / item.totalTicks) * 100);
+}
+
+function queueItemEta(item: Entity["queue"][number]) {
+  const seconds = Math.ceil(item.remainingTicks / TICKS_PER_SECOND);
+  return seconds <= 0 ? "完成" : `${seconds}s`;
 }
 
 function producerSpeedText(count: number) {
@@ -1411,11 +1812,21 @@ function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, se
   if (!hasCompletedDefinition(snapshot, sourceId)) {
     return { disabled: true, kind: "locked", label: `缺${sourceLabel}`, reason: `需要先完成 ${sourceLabel}。`, selectedSource };
   }
+  const missingUnitPrerequisite = (def.prerequisites ?? []).find((prerequisite) => !hasCompletedDefinition(snapshot, prerequisite));
+  if (missingUnitPrerequisite) {
+    return {
+      disabled: true,
+      kind: "locked",
+      label: `缺${definitions[missingUnitPrerequisite].label}`,
+      reason: `需要先完成 ${definitions[missingUnitPrerequisite].label}。`,
+      selectedSource,
+    };
+  }
   if (id === "bulwark_car" && !hasCompletedDefinition(snapshot, "tech_foundry")) {
     return { disabled: true, kind: "locked", label: "缺构型所", reason: "需要先完成构型所。", selectedSource };
   }
   if (id === "bulwark_car" && !snapshot.upgrades.reinforced_permit) {
-    return { disabled: true, kind: "locked", label: "缺许可", reason: "需要在装配坞完成重构许可。", selectedSource };
+    return { disabled: true, kind: "locked", label: "缺许可", reason: "需要在构型所完成重构许可。", selectedSource };
   }
   if (sources.length === 0) {
     return { disabled: true, kind: "locked", label: "无产线", reason: `没有可用的 ${sourceLabel}。`, selectedSource };
@@ -1436,26 +1847,32 @@ function productionStatus(snapshot: PlayerViewSnapshot, id: ProductionUnitId, se
   };
 }
 
-function reinforcedPermitStatus(snapshot: PlayerViewSnapshot, selectedIds: EntityId[]) {
-  const docks = snapshot.entities.filter((entity) => entity.playerId === snapshot.playerId && entity.defId === "assembly_dock" && entity.completed);
-  const selectedSource = docks.some((entity) => selectedIds.includes(entity.id));
-  const queued = docks.some((entity) => entity.queue.some((item) => item.id === "reinforced_permit"));
-  if (!hasCompletedDefinition(snapshot, "tech_foundry")) {
+function technologyStatus(snapshot: PlayerViewSnapshot, id: UpgradeId, selectedIds: EntityId[]) {
+  const technology = technologies[id];
+  const foundries = snapshot.entities.filter((entity) => entity.playerId === snapshot.playerId && entity.defId === "tech_foundry" && entity.completed);
+  const selectedSource = foundries.some((entity) => selectedIds.includes(entity.id));
+  const queued = foundries.some((entity) => entity.queue.some((item) => item.id === id));
+  const missingPrerequisite = technology.prerequisites.find((prerequisite) => !hasCompletedDefinition(snapshot, prerequisite));
+  if (missingPrerequisite) {
+    return { disabled: true, kind: "locked", label: `缺${definitions[missingPrerequisite].label}`, reason: `需要先完成 ${definitions[missingPrerequisite].label}。`, selectedSource };
+  }
+  const missingUpgrade = technology.upgradePrerequisites?.find((prerequisite) => !snapshot.upgrades[prerequisite]);
+  if (missingUpgrade) {
+    return { disabled: true, kind: "locked", label: `缺${technologies[missingUpgrade].label}`, reason: `需要先完成 ${technologies[missingUpgrade].label}。`, selectedSource };
+  }
+  if (snapshot.upgrades[id]) {
+    return { disabled: true, kind: "locked", label: "已完成", reason: `${technology.label} 已完成。`, selectedSource };
+  }
+  if (foundries.length === 0) {
     return { disabled: true, kind: "locked", label: "缺构型所", reason: "需要先完成构型所。", selectedSource };
   }
-  if (snapshot.upgrades.reinforced_permit) {
-    return { disabled: true, kind: "locked", label: "已完成", reason: "重构许可已完成。", selectedSource };
-  }
-  if (docks.length === 0) {
-    return { disabled: true, kind: "locked", label: "缺装配坞", reason: "需要先完成装配坞。", selectedSource };
-  }
   if (queued) {
-    return { disabled: true, kind: "ready", label: "研究中", reason: "重构许可已在队列中。", selectedSource };
+    return { disabled: true, kind: "ready", label: "研究中", reason: `${technology.label} 已在构型所队列中。`, selectedSource };
   }
-  if (snapshot.resources < 900) {
-    return { disabled: true, kind: "shortage", label: "缺相壤", reason: "相壤不足：需要 900。", selectedSource };
+  if (snapshot.resources < technology.cost) {
+    return { disabled: true, kind: "shortage", label: "缺相壤", reason: `相壤不足：需要 ${technology.cost}。`, selectedSource };
   }
-  return { disabled: false, kind: "ready", label: selectedSource ? "选中产线" : "可研究", reason: "在装配坞研究重构许可。", selectedSource };
+  return { disabled: false, kind: "ready", label: selectedSource ? "选中研究所" : "可研究", reason: `在构型所研究${technology.label}。`, selectedSource };
 }
 
 function completedProducersFor(snapshot: PlayerViewSnapshot, id: DefinitionId) {
@@ -1468,6 +1885,12 @@ function productionTags(id: ProductionUnitId) {
   const tags = [`源:${definitions[meta.source].label}`, buildTimeText(id), meta.counter];
   if (def.weaponId) tags.push(`射程 ${weapons[def.weaponId].range}`);
   if (def.canHarvest) tags.push("采集");
+  if (def.domain === "air") tags.push("空中");
+  if (def.domain === "water") tags.push("水面");
+  if (id === "magnetic_soldier") tags.push("重甲克制");
+  if (id === "machine_gunner") tags.push("人员压制");
+  if (id === "missile_trooper") tags.push("地空双用");
+  if (id === "military_dog") tags.push("只打人员");
   tags.push(armorText(def.armor));
   return tags;
 }

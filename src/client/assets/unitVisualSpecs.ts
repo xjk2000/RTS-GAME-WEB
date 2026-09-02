@@ -1,7 +1,7 @@
 import { definitions } from "../../simulation/content";
 import type { DefinitionId } from "../../simulation/types";
 
-export type UnitVisualSpecId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "silt_harvester">;
+export type UnitVisualSpecId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "sky_lancer" | "tide_cutter" | "silt_harvester">;
 
 export type UnitVisualSpec = {
   id: UnitVisualSpecId;
@@ -23,7 +23,7 @@ export type UnitVisualSpec = {
   };
 };
 
-export const unitVisualSpecOrder = ["silt_harvester", "vector_team", "anchor_squad", "line_skiff", "mantle_tank", "bulwark_car"] as const satisfies readonly UnitVisualSpecId[];
+export const unitVisualSpecOrder = ["silt_harvester", "vector_team", "anchor_squad", "line_skiff", "mantle_tank", "bulwark_car", "sky_lancer", "tide_cutter"] as const satisfies readonly UnitVisualSpecId[];
 
 const visualSpecs = {
   silt_harvester: {
@@ -98,6 +98,30 @@ const visualSpecs = {
     minimumDistinctParts: 6,
     meshBudget: { target: 10, max: 16 },
   },
+  sky_lancer: {
+    blenderObjectPrefix: "DA_UNIT_sky_lancer",
+    topSilhouette: "悬浮棱翼 + 前向能束矛 + 下置稳定环",
+    primaryReadCues: ["悬浮棱翼", "前向能束矛", "下置稳定环"],
+    motionReadCues: ["空中悬停", "俯冲朝向", "地面投影影环"],
+    primitiveSignature: ["floating_wing", "lance_emitter", "stabilizer_ring"],
+    blenderBrief: "轻型空中战机，使用悬浮棱翼、前向能束矛和下置稳定环建立空中识别，不使用现实飞机或经典战机轮廓。",
+    originalityGuardrails: ["不复刻现实飞机与经典 RTS 战机剪影", "不使用现实航空标识", "不做写实机翼铆接细节"],
+    approximateHeight: 1.8,
+    minimumDistinctParts: 5,
+    meshBudget: { target: 9, max: 14 },
+  },
+  tide_cutter: {
+    blenderObjectPrefix: "DA_UNIT_tide_cutter",
+    topSilhouette: "低矮双浮体 + 前置弧炮 + 潮线尾迹",
+    primaryReadCues: ["双浮体", "前置弧炮", "潮线尾迹"],
+    motionReadCues: ["水面滑行", "转向侧倾", "水域专属路径"],
+    primitiveSignature: ["twin_hulls", "arc_emitter", "wake_line"],
+    blenderBrief: "轻型潮汐炮艇，双浮体和前置弧炮表达水面骚扰职责；保持低模抽象，不使用现实军舰轮廓。",
+    originalityGuardrails: ["不复刻现实快艇或经典 RTS 舰船轮廓", "不使用现实海军标识", "不做写实舰桥和炮塔细节"],
+    approximateHeight: 0.9,
+    minimumDistinctParts: 5,
+    meshBudget: { target: 9, max: 14 },
+  },
 } satisfies Record<UnitVisualSpecId, Omit<UnitVisualSpec, "id" | "assetId" | "footprintLabel" | "forwardAxis">>;
 
 export const unitVisualSpecs = unitVisualSpecOrder.reduce(
@@ -115,7 +139,7 @@ export const unitVisualSpecs = unitVisualSpecOrder.reduce(
 );
 
 export function isUnitVisualSpecId(id: string): id is UnitVisualSpecId {
-  return id === "silt_harvester" || id === "vector_team" || id === "anchor_squad" || id === "line_skiff" || id === "mantle_tank" || id === "bulwark_car";
+  return id === "silt_harvester" || id === "vector_team" || id === "anchor_squad" || id === "line_skiff" || id === "mantle_tank" || id === "bulwark_car" || id === "sky_lancer" || id === "tide_cutter";
 }
 
 export function unitVisualSpecFor(id: UnitVisualSpecId) {

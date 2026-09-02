@@ -1,7 +1,7 @@
 import { definitions, weapons } from "../simulation/content";
 import type { DefinitionId, Entity, EntityId, PlayerViewSnapshot, Vec2 } from "../simulation/types";
 
-type UnitDefinitionId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "silt_harvester">;
+type UnitDefinitionId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "military_dog" | "magnetic_soldier" | "machine_gunner" | "missile_trooper" | "line_skiff" | "mantle_tank" | "bulwark_car" | "sky_lancer" | "tide_cutter" | "silt_harvester">;
 
 export type UnitRiskLevel = "stable" | "damaged" | "critical";
 
@@ -34,6 +34,26 @@ const unitRoleCatalog: Record<UnitDefinitionId, { role: string; speed: string; t
     speed: "低速",
     tags: ["反重型", "守线", "人员"],
   },
+  military_dog: {
+    role: "近战扑杀",
+    speed: "高速",
+    tags: ["军犬", "只攻击人员", "一口击杀"],
+  },
+  magnetic_soldier: {
+    role: "磁电反装甲",
+    speed: "低速",
+    tags: ["高级步兵", "反重型", "控场"],
+  },
+  machine_gunner: {
+    role: "持续火力压制",
+    speed: "高速",
+    tags: ["高级步兵", "反人员", "压制"],
+  },
+  missile_trooper: {
+    role: "导弹支援",
+    speed: "低速",
+    tags: ["高级步兵", "反装甲", "防空"],
+  },
   line_skiff: {
     role: "高速侦察压制",
     speed: "高速",
@@ -48,6 +68,16 @@ const unitRoleCatalog: Record<UnitDefinitionId, { role: string; speed: string; t
     role: "重装拆防",
     speed: "低速",
     tags: ["重型", "反轻型", "拆建筑"],
+  },
+  sky_lancer: {
+    role: "空中截击",
+    speed: "高速",
+    tags: ["空中", "骚扰", "反空中"],
+  },
+  tide_cutter: {
+    role: "潮汐炮艇",
+    speed: "中速",
+    tags: ["水面", "反地面", "沿岸压制"],
   },
   silt_harvester: {
     role: "资源采集",
@@ -140,7 +170,7 @@ function navigationText(snapshot: PlayerViewSnapshot, entity: Entity) {
 }
 
 function isUnitDefinitionId(defId: Entity["defId"]): defId is UnitDefinitionId {
-  return defId === "vector_team" || defId === "anchor_squad" || defId === "line_skiff" || defId === "mantle_tank" || defId === "bulwark_car" || defId === "silt_harvester";
+  return defId === "vector_team" || defId === "anchor_squad" || defId === "military_dog" || defId === "magnetic_soldier" || defId === "machine_gunner" || defId === "missile_trooper" || defId === "line_skiff" || defId === "mantle_tank" || defId === "bulwark_car" || defId === "sky_lancer" || defId === "tide_cutter" || defId === "silt_harvester";
 }
 
 function unitRiskLevel(hpRatio: number): UnitRiskLevel {

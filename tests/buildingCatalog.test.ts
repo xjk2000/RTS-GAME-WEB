@@ -20,6 +20,8 @@ describe("building catalog", () => {
       "tech_foundry",
       "relay_pylon",
       "cutoff_tower",
+      "flak_tower",
+      "missile_tower",
     ]);
   });
 
@@ -146,7 +148,7 @@ describe("building catalog", () => {
     const markdown = renderBuildingAssetBriefMarkdown();
 
     expect(markdown).toContain("# Blender 建筑资产交接 Brief");
-    expect(markdown).toContain("当前资产状态 | 9 座第一阶段建筑均已有程序化兜底");
+    expect(markdown).toContain("当前资产状态 | 11 座第一阶段建筑均已有程序化兜底");
     expect(markdown).toContain("## 接入验收清单");
 
     for (const id of buildingCatalogOrder) {
@@ -173,6 +175,8 @@ describe("building catalog", () => {
       tech_foundry: ["tech-unlock"],
       relay_pylon: ["construction-network", "relay-link"],
       cutoff_tower: ["weapon-range"],
+      flak_tower: ["weapon-range"],
+      missile_tower: ["weapon-range"],
     };
 
     for (const id of buildingCatalogOrder) {

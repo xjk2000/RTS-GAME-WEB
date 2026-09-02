@@ -120,6 +120,28 @@ const visualSpecs = {
     minimumDistinctParts: 5,
     meshBudget: { target: 9, max: 14 },
   },
+  flak_tower: {
+    blenderObjectPrefix: "DA_BLD_flak_tower",
+    topSilhouette: "双联拦截炮头 + 低矮塔身 + 空域警戒环",
+    primaryReadCues: ["向上炮头", "双联拦截器", "空域警戒环"],
+    primitiveSignature: ["flak_twin_emitters", "low_tower_shaft", "air_warning_ring"],
+    blenderBrief: "低矮防空塔、双联向上拦截器和空域警戒环；灰盒阶段优先读出只负责防空。",
+    originalityGuardrails: ["不复刻现实高射炮", "不使用经典 RTS 防空炮塔轮廓", "不添加现实军标"],
+    approximateHeight: 2.6,
+    minimumDistinctParts: 5,
+    meshBudget: { target: 9, max: 14 },
+  },
+  missile_tower: {
+    blenderObjectPrefix: "DA_BLD_missile_tower",
+    topSilhouette: "高位导弹舱 + 旋转基座 + 追迹灯带",
+    primaryReadCues: ["高位导弹舱", "旋转基座", "追迹灯带"],
+    primitiveSignature: ["missile_pod", "tracking_base", "targeting_strip"],
+    blenderBrief: "高位综合导弹舱、旋转基座和追迹灯带；读作地空双用的高级防区节点。",
+    originalityGuardrails: ["不复刻经典 RTS 爱国者/导弹塔轮廓", "不使用现实导弹型号", "不添加现实军标"],
+    approximateHeight: 3.5,
+    minimumDistinctParts: 6,
+    meshBudget: { target: 11, max: 17 },
+  },
 } satisfies Record<
   BuildingCatalogId,
   Omit<BuildingVisualSpec, "id" | "assetId" | "footprintLabel">

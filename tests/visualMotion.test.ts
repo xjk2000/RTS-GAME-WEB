@@ -3,6 +3,7 @@ import {
   commandPathRiskMarkers,
   continuousLocomotionPhase,
   hasIndependentVisualTurret,
+  isCameraShakeEvent,
   roundedVisualWaypoints,
   unitVisualMotionProfile,
   visualAimAlignment,
@@ -20,6 +21,12 @@ import {
 } from "../src/client/visualMotion";
 
 describe("visual motion helpers", () => {
+  it("keeps ordinary attacks local and reserves camera shake for superweapon impacts", () => {
+    expect(isCameraShakeEvent({ kind: "weaponFire" })).toBe(false);
+    expect(isCameraShakeEvent({ kind: "damage" })).toBe(false);
+    expect(isCameraShakeEvent({ kind: "superweaponImpact" })).toBe(true);
+  });
+
   it("keeps turret and fixed-front visual rules aligned by unit role", () => {
     expect(hasIndependentVisualTurret({ kind: "unit", defId: "mantle_tank" })).toBe(true);
     expect(hasIndependentVisualTurret({ kind: "unit", defId: "line_skiff" })).toBe(false);

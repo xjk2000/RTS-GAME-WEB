@@ -23,12 +23,13 @@ export function findPath(map: GameMap, start: Vec2, goal: Vec2): Vec2[] {
   return findPathWithOptions(map, start, goal);
 }
 
-export function findPathWithOptions(map: GameMap, start: Vec2, goal: Vec2, options: { blocked?: Set<string> } = {}): Vec2[] {
+export function findPathWithOptions(map: GameMap, start: Vec2, goal: Vec2, options: { blocked?: Set<string>; domain?: "ground" | "water" } = {}): Vec2[] {
   const sx = Math.round(start.x);
   const sz = Math.round(start.z);
   const blocked = options.blocked ?? new Set<string>();
   const startKey = key(sx, sz);
-  const reachableGoal = nearestPassableCell(map, { x: Math.round(goal.x), z: Math.round(goal.z) }, { x: sx, z: sz }, blocked, startKey);
+  const domain = options.domain ?? "ground";
+  const reachableGoal = nearestPassableCell(map, { x: Math.round(goal.x), z: Math.round(goal.z) }, { x: sx, z: sz }, blocked, startKey, domain);
   if (!reachableGoal || (sx === reachableGoal.x && sz === reachableGoal.z)) return [];
   const gx = reachableGoal.x;
   const gz = reachableGoal.z;
@@ -56,7 +57,7 @@ export function findPathWithOptions(map: GameMap, start: Vec2, goal: Vec2, optio
       const nx = current.x + direction.x;
       const nz = current.z + direction.z;
       const neighborKey = key(nx, nz);
-      if (!canStep(map, current.x, current.z, direction, blocked, startKey) || closed.has(neighborKey)) continue;
+      if (!canStep(map, current.x, current.z, direction, blocked, startKey, domain) || closed.has(neighborKey)) continue;
       const tentative = (gScore.get(currentKey) ?? 0) + direction.cost;
       if (tentative >= (gScore.get(neighborKey) ?? Number.POSITIVE_INFINITY)) continue;
       cameFrom.set(neighborKey, currentKey);
@@ -72,29 +73,29 @@ export function pathCellKey(point: Vec2) {
   return key(Math.round(point.x), Math.round(point.z));
 }
 
-function canStep(map: GameMap, x: number, z: number, direction: Vec2, blocked: Set<string>, startKey: string) {
+function canStep(map: GameMap, x: number, z: number, direction: Vec2, blocked: Set<string>, startKey: string, domain: "ground" | "water") {
   const nx = x + direction.x;
   const nz = z + direction.z;
-  if (!isPathCellOpen(map, nx, nz, blocked, startKey)) return false;
+  if (!isPathCellOpen(map, nx, nz, blocked, startKey, domain)) return false;
   if (direction.x !== 0 && direction.z !== 0) {
-    return isPathCellOpen(map, x + direction.x, z, blocked, startKey) && isPathCellOpen(map, x, z + direction.z, blocked, startKey);
+    return isPathCellOpen(map, x + direction.x, z, blocked, startKey, domain) && isPathCellOpen(map, x, z + direction.z, blocked, startKey, domain);
   }
   return true;
 }
 
-function isPathCellOpen(map: GameMap, x: number, z: number, blocked: Set<string>, startKey: string) {
+function isPathCellOpen(map: GameMap, x: number, z: number, blocked: Set<string>, startKey: string, domain: "ground" | "water") {
   const cell = key(x, z);
-  return isPassable(map, x, z) && (!blocked.has(cell) || cell === startKey);
+  return isPassable(map, x, z, domain) && (!blocked.has(cell) || cell === startKey);
 }
 
-function nearestPassableCell(map: GameMap, goal: Vec2, start: Vec2, blocked: Set<string>, startKey: string) {
-  if (isPathCellOpen(map, goal.x, goal.z, blocked, startKey)) return goal;
+function nearestPassableCell(map: GameMap, goal: Vec2, start: Vec2, blocked: Set<string>, startKey: string, domain: "ground" | "water") {
+  if (isPathCellOpen(map, goal.x, goal.z, blocked, startKey, domain)) return goal;
   let best: Vec2 | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
   for (let radius = 1; radius <= 8; radius += 1) {
     for (let z = goal.z - radius; z <= goal.z + radius; z += 1) {
       for (let x = goal.x - radius; x <= goal.x + radius; x += 1) {
-        if (!inBounds(x, z, map.size) || !isPathCellOpen(map, x, z, blocked, startKey)) continue;
+        if (!inBounds(x, z, map.size) || !isPathCellOpen(map, x, z, blocked, startKey, domain)) continue;
         const ring = Math.max(Math.abs(x - goal.x), Math.abs(z - goal.z));
         if (ring !== radius) continue;
         const score = Math.hypot(x - goal.x, z - goal.z) * 100 + Math.hypot(x - start.x, z - start.z);

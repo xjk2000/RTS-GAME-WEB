@@ -22,7 +22,12 @@ test.describe("desktop browser demo smoke", () => {
   test("loads the default skirmish with a nonblank battlefield and readable HUD", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByTestId("app-shell")).toBeVisible();
+    await expect(page.getByTestId("start-screen")).toBeVisible();
+    await expect(page.getByTestId("ai-difficulty-select")).toHaveValue("normal");
+    await page.getByTestId("ai-difficulty-select").selectOption("hard");
+    await page.getByTestId("start-game-button").click();
     await expect(page.getByRole("heading", { name: "暮环协议" })).toBeVisible();
+    await expect(page.getByTestId("top-hud")).toContainText("AI 困难");
     await expect(page.getByTestId("battlefield").locator("canvas")).toBeVisible();
     await expect(page.getByTestId("match-guide")).toContainText("作战目标");
     await expect(page.getByTestId("command-drawer")).toContainText("建造");
@@ -36,6 +41,7 @@ test.describe("desktop browser demo smoke", () => {
 
   test("guide focus is a client-only helper and does not enqueue commands", async ({ page }) => {
     await page.goto("/");
+    await page.getByTestId("start-game-button").click();
     await expect(page.getByTestId("match-guide")).toContainText("建造整流站");
     await expect(commandCounter(page)).resolves.toBe("0/0");
 
@@ -71,6 +77,7 @@ test.describe("desktop browser demo smoke", () => {
 
   test("restart keeps the demo shell playable", async ({ page }) => {
     await page.goto("/");
+    await page.getByTestId("start-game-button").click();
 
     await page.getByTestId("restart-button").click();
 
@@ -104,6 +111,8 @@ test.describe("mobile browser demo smoke", () => {
   test("keeps the default skirmish playable on a narrow touch viewport", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByTestId("app-shell")).toBeVisible();
+    await expect(page.getByTestId("start-screen")).toBeVisible();
+    await page.getByTestId("start-game-button").click();
     await expect(page.getByRole("heading", { name: "暮环协议" })).toBeVisible();
     await expect(page.getByTestId("match-guide")).toContainText("作战目标");
     await expect(page.getByTestId("command-drawer")).toContainText("建造");

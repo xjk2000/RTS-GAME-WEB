@@ -1,23 +1,34 @@
 import { definitions, validateContent, weapons } from "./content";
+import { aiDifficultySettings, PLAYER_STARTING_RESOURCES } from "./aiDifficulty";
+import { factionFor } from "./factions";
 import { hashWorld } from "./hash";
-import { cellIndex, inBounds, isBuildable, isPassable, makeDusklineMap, randomDiagonalStartPair, validateMap } from "./map";
+import { cellIndex, fixedStartLocations, inBounds, isBuildable, isPassable, makeDusklineMap, randomStartLocations, validateMap } from "./map";
+import { matchSlotsForMode, type MatchSlot } from "./modes";
 import { findPathWithOptions, pathCellKey } from "./pathfinding";
+import { technologyFor } from "./technology";
 import {
   MAP_SIZE,
   TICKS_PER_SECOND,
+  type AiDifficulty,
   type Command,
   type CommandEnvelope,
   type CommandReplay,
+  type CombatDomain,
   type DefinitionId,
   type DiagnosticsSnapshot,
   type Entity,
   type EntityId,
   type EntityOrder,
+  type FactionId,
+  type MatchModeId,
+  type MapVariantId,
   type PlayerId,
   type PlayerState,
   type PlayerViewSnapshot,
   type ResultCode,
   type SimEvent,
+  type StartingArmySize,
+  type UpgradeId,
   type Vec2,
   type WorldState,
 } from "./types";
@@ -30,21 +41,41 @@ const REPAIR_HP_PER_RESOURCE = 4;
 const REPAIR_CHUNK_RATIO = 0.25;
 const SELL_REFUND_RATIO = 0.5;
 const PRODUCER_SPEED_BONUS_PER_EXTRA_MILLI = 5;
-const AI_FIRST_PRESSURE_WAVE_TICK = 120 * TICKS_PER_SECOND;
-const AI_PRESSURE_WAVE_INTERVAL_TICKS = 120 * TICKS_PER_SECOND;
 const diagnosticsByWorld = new WeakMap<WorldState, DiagnosticsSnapshot>();
 const pathCacheByWorld = new WeakMap<WorldState, Map<string, Vec2[]>>();
 const footprintBlockCacheByWorld = new WeakMap<WorldState, Map<string, Set<string>>>();
-const terrainFootprintBlockCacheByWorld = new WeakMap<WorldState, Map<number, Set<string>>>();
+const terrainFootprintBlockCacheByWorld = new WeakMap<WorldState, Map<string, Set<string>>>();
+const aiIntelByWorld = new WeakMap<WorldState, Map<PlayerId, Map<EntityId, { defId: DefinitionId; lastSeenTick: number }>>>();
+const visibleCellsByWorld = new WeakMap<WorldState, Map<PlayerId, { tick: number; signalOverwatch: boolean; cells: Uint8Array }>>();
+const visionOffsetsByRadius = new Map<number, Array<[number, number]>>();
 const FORMATION_PATH_RESERVATION_LIMIT = 12;
 const FORMATION_CORRIDOR_RESERVATION_STEPS = 5;
 const FORMATION_PACE_UNIT_LIMIT = 8;
+const AI_INTEL_MEMORY_TICKS = 45 * TICKS_PER_SECOND;
+const COMBAT_SUPPORT_RADIUS = 4;
 
 type TrafficReservations = Map<string, EntityId>;
 type SimulationOptions = {
   randomizeStarts?: boolean;
   startingBase?: "full" | "coreOnly";
+  faction1?: FactionId;
+  faction2?: FactionId;
+  mapVariant?: MapVariantId;
+  matchMode?: MatchModeId;
+  aiDifficulty?: AiDifficulty;
+  startingArmySize?: StartingArmySize;
 };
+
+const ALL_PLAYER_IDS = [1, 2, 3, 4, 5] as const;
+
+function areAllied(world: WorldState, first: PlayerId | 0, second: PlayerId | 0) {
+  if (first === 0 || second === 0) return false;
+  return world.players[first].teamId === world.players[second].teamId;
+}
+
+function areFriendlyForTraffic(world: WorldState, first: PlayerId | 0, second: PlayerId | 0) {
+  return first === second || (world.matchMode !== "1v1" && areAllied(world, first, second));
+}
 
 export type SimulationHost = {
   world: WorldState;
@@ -58,23 +89,31 @@ export function createSimulation(seed = 20260810, options: SimulationOptions = {
   validateContent();
   const randomizeStarts = options.randomizeStarts ?? false;
   const startingBase = options.startingBase ?? "full";
-  const map = makeDusklineMap(randomizeStarts ? randomDiagonalStartPair(seed) : undefined);
+  const mapVariant = options.mapVariant ?? "mingxi_plateau";
+  const matchMode = options.matchMode ?? "1v1";
+  const aiDifficulty = options.aiDifficulty ?? "normal";
+  const startingArmySize = options.startingArmySize ?? 0;
+  const slots = matchSlotsForMode(matchMode, {
+    player: options.faction1 ?? "dawn_union",
+    ai: options.faction2 ?? "tide_syndicate",
+  });
+  const activePlayerIds = slots.map((slot) => slot.id);
+  const starts = randomizeStarts ? randomStartLocations(activePlayerIds, seed) : fixedStartLocations(activePlayerIds);
+  const map = makeDusklineMap(starts, mapVariant);
   validateMap(map);
+  const slotById = new Map(slots.map((slot) => [slot.id, slot]));
 
   const world: WorldState = {
     tick: 0,
     seed,
     nextEntityId: 1,
-    players: {
-      1: createPlayer(1),
-      2: createPlayer(2),
-    },
+    matchMode,
+    aiDifficulty,
+    activePlayerIds,
+    players: Object.fromEntries(ALL_PLAYER_IDS.map((id) => [id, createPlayer(id, slotById.get(id), aiDifficulty)])) as Record<PlayerId, PlayerState>,
     entities: new Map(),
     events: [],
-    explored: {
-      1: new Uint8Array(MAP_SIZE * MAP_SIZE),
-      2: new Uint8Array(MAP_SIZE * MAP_SIZE),
-    },
+    explored: Object.fromEntries(ALL_PLAYER_IDS.map((id) => [id, new Uint8Array(MAP_SIZE * MAP_SIZE)])) as Record<PlayerId, Uint8Array>,
     result: "running",
     map,
   };
@@ -87,8 +126,7 @@ export function createSimulation(seed = 20260810, options: SimulationOptions = {
   footprintBlockCacheByWorld.set(world, new Map());
   terrainFootprintBlockCacheByWorld.set(world, new Map());
 
-  seedPlayerBase(world, 1, map.starts[1], startingBase);
-  seedPlayerBase(world, 2, map.starts[2], startingBase);
+  for (const playerId of activePlayerIds) seedPlayerBase(world, playerId, map.starts[playerId], startingBase, startingArmySize);
   addStartingResources(world);
   addResource(world, 48, 48, 20000);
   recalcPower(world);
@@ -150,6 +188,12 @@ export function createSimulation(seed = 20260810, options: SimulationOptions = {
         seed,
         randomizeStarts,
         startingBase,
+        faction1: world.players[1].factionId,
+        faction2: world.players[2].factionId,
+        mapVariant: world.map.variant,
+        matchMode: world.matchMode,
+        aiDifficulty: world.aiDifficulty,
+        startingArmySize,
         tickRate: TICKS_PER_SECOND,
         finalTick: world.tick,
         finalResult: world.result,
@@ -169,7 +213,16 @@ export function runCommandReplay(replay: CommandReplay) {
     throw new Error(`Replay tick rate mismatch: ${replay.tickRate}`);
   }
 
-  const sim = createSimulation(replay.seed, { randomizeStarts: replay.randomizeStarts ?? false, startingBase: replay.startingBase ?? "full" });
+  const sim = createSimulation(replay.seed, {
+    randomizeStarts: replay.randomizeStarts ?? false,
+    startingBase: replay.startingBase ?? "full",
+    faction1: replay.faction1,
+    faction2: replay.faction2,
+    mapVariant: replay.mapVariant,
+    matchMode: replay.matchMode,
+    aiDifficulty: replay.aiDifficulty,
+    startingArmySize: replay.startingArmySize,
+  });
   const initialCheckpoint = replay.checkpoints.find((checkpoint) => checkpoint.tick === 0);
   if (initialCheckpoint) {
     const initialHash = hashWorld(sim.world);
@@ -200,11 +253,17 @@ export function runCommandReplay(replay: CommandReplay) {
   return sim;
 }
 
-function createPlayer(id: PlayerId): PlayerState {
+function createPlayer(id: PlayerId, slot?: MatchSlot, aiDifficulty: AiDifficulty = "normal"): PlayerState {
   return {
     id,
-    resources: 3600,
-    defeated: false,
+    active: Boolean(slot),
+    isAi: slot?.isAi ?? false,
+    teamId: slot?.teamId ?? 3,
+    colorId: slot?.colorId ?? "lime",
+    label: slot?.label ?? "未启用",
+    factionId: slot?.factionId ?? "dawn_union",
+    resources: slot ? (slot.isAi ? aiDifficultySettings[aiDifficulty].startingResources : PLAYER_STARTING_RESOURCES) : 0,
+    defeated: !slot,
     powerSupply: 0,
     powerDemand: 0,
     powerEfficiency: 1000,
@@ -215,14 +274,34 @@ function createPlayer(id: PlayerId): PlayerState {
   };
 }
 
-function seedPlayerBase(world: WorldState, playerId: PlayerId, start: Vec2, startingBase: SimulationOptions["startingBase"]) {
+function seedPlayerBase(
+  world: WorldState,
+  playerId: PlayerId,
+  start: Vec2,
+  startingBase: SimulationOptions["startingBase"],
+  startingArmySize: StartingArmySize,
+) {
   addEntity(world, "core_hub", "building", playerId, start.x, start.z, true);
-  if (startingBase === "coreOnly") return;
-  addEntity(world, "rectifier", "building", playerId, start.x + (playerId === 1 ? 6 : -6), start.z, true);
-  addEntity(world, "silt_harvester", "unit", playerId, start.x + (playerId === 1 ? 4 : -4), start.z + 4, true);
-  addEntity(world, "vector_team", "unit", playerId, start.x + (playerId === 1 ? 1 : -1), start.z + (playerId === 1 ? 7 : -7), true);
-  addEntity(world, "anchor_squad", "unit", playerId, start.x + (playerId === 1 ? 2 : -2), start.z + (playerId === 1 ? 7 : -7), true);
-  addEntity(world, "line_skiff", "unit", playerId, start.x + (playerId === 1 ? 5 : -5), start.z + (playerId === 1 ? 7 : -7), true);
+  const openingX = playerId === 1 ? 1 : playerId === 2 ? -1 : Math.sign(MAP_SIZE / 2 - start.x) || 1;
+  const openingZ = playerId === 1 ? 1 : playerId === 2 ? -1 : Math.sign(MAP_SIZE / 2 - start.z) || 1;
+  if (startingBase === "coreOnly") {
+    seedStartingArmy(world, playerId, start, openingX, openingZ, startingArmySize);
+    return;
+  }
+  addEntity(world, "rectifier", "building", playerId, start.x + openingX * 6, start.z, true);
+  addEntity(world, "silt_harvester", "unit", playerId, start.x + openingX * 4, start.z + openingZ * 4, true);
+  addEntity(world, "vector_team", "unit", playerId, start.x + openingX, start.z + openingZ * 7, true);
+  addEntity(world, "anchor_squad", "unit", playerId, start.x + openingX * 2, start.z + openingZ * 7, true);
+  addEntity(world, "line_skiff", "unit", playerId, start.x + openingX * 5, start.z + openingZ * 7, true);
+}
+
+function seedStartingArmy(world: WorldState, playerId: PlayerId, start: Vec2, openingX: number, openingZ: number, startingArmySize: StartingArmySize) {
+  const roster: DefinitionId[] = ["vector_team", "anchor_squad", "line_skiff", "vector_team", "anchor_squad", "line_skiff"];
+  for (let index = 0; index < startingArmySize; index += 1) {
+    const row = Math.floor(index / 3);
+    const column = index % 3;
+    addEntity(world, roster[index], "unit", playerId, start.x + openingX * (3 + column), start.z + openingZ * (5 + row * 2), true);
+  }
 }
 
 function addResource(world: WorldState, x: number, z: number, resources: number) {
@@ -232,7 +311,7 @@ function addResource(world: WorldState, x: number, z: number, resources: number)
 }
 
 function addStartingResources(world: WorldState) {
-  const nodes = [
+  const nodes = world.map.resourceSpawns ?? [
     { x: 11, z: 30, resources: 12000 },
     { x: 30, z: 12, resources: 14000 },
     { x: 85, z: 30, resources: 12000 },
@@ -260,6 +339,7 @@ function addEntity(
     defId,
     kind,
     playerId,
+    colorId: playerId === 0 ? undefined : world.players[playerId].colorId,
     x,
     z,
     hp: def?.hp ?? 1,
@@ -322,8 +402,8 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
     return;
   }
   if (command.kind === "enqueueUpgrade") {
-    const result = enqueueUpgrade(world, playerId, command.producerId);
-    pushEvent(world, "enqueueUpgrade", result, command.producerId, undefined, undefined, "重构许可");
+    const result = enqueueUpgrade(world, playerId, command.producerId, command.upgradeId);
+    pushEvent(world, "enqueueUpgrade", result, command.producerId, undefined, undefined, technologyFor(command.upgradeId).label);
     return;
   }
   if (command.kind === "cancelUpgrade") {
@@ -366,7 +446,7 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
       applied = true;
     } else if (command.kind === "move") {
       const target = formationTargets.get(entity.id) ?? command.target;
-      if (!isPassable(world.map, Math.round(target.x), Math.round(target.z))) continue;
+      if (!isPassableForEntity(world, entity, Math.round(target.x), Math.round(target.z))) continue;
       const order = makeFormationMoveOrder(world, entity, target, "move", formationTargets, formationUnits, commandStaticBlocked, formationCorridorReservations, formationPaceTicks);
       if (moveOrderHasReachableTarget(entity, order)) {
         reserveFormationPath(entity, order.path, formationCorridorReservations);
@@ -377,7 +457,7 @@ function executeCommand(world: WorldState, envelope: CommandEnvelope) {
     } else if (command.kind === "attackMove") {
       const target = formationTargets.get(entity.id) ?? command.target;
       if (!unitHasWeapon(entity)) continue;
-      if (!isPassable(world.map, Math.round(target.x), Math.round(target.z))) continue;
+      if (!isPassableForEntity(world, entity, Math.round(target.x), Math.round(target.z))) continue;
       const order = makeFormationMoveOrder(world, entity, target, "attackMove", formationTargets, formationUnits, commandStaticBlocked, formationCorridorReservations, formationPaceTicks);
       if (moveOrderHasReachableTarget(entity, order)) {
         reserveFormationPath(entity, order.path, formationCorridorReservations);
@@ -421,7 +501,17 @@ function formationPaceTicksPerCell(units: Entity[]) {
 
 function canAttackCommandTarget(world: WorldState, entity: Entity, targetId: EntityId) {
   const target = world.entities.get(targetId);
-  return Boolean(unitHasWeapon(entity) && target && target.completed && target.kind !== "resource" && target.playerId !== 0 && target.playerId !== entity.playerId);
+  const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
+  const weapon = def?.weaponId ? weapons[def.weaponId] : undefined;
+  return Boolean(
+    weapon &&
+      target &&
+      target.completed &&
+      target.kind !== "resource" &&
+      target.playerId !== 0 &&
+      !areAllied(world, entity.playerId, target.playerId) &&
+      weaponCanTarget(weapon, target),
+  );
 }
 
 function unitHasWeapon(entity: Entity) {
@@ -458,11 +548,17 @@ function makeMoveOrder(
   baseBlocked?: Set<string>,
   paceTicksPerCell?: number,
 ): Extract<EntityOrder, { kind: "move" | "attackMove" }> {
+  if (isAirUnit(entity)) {
+    return paceTicksPerCell
+      ? { kind, target, path: [{ x: roundCoord(target.x), z: roundCoord(target.z) }], cursor: 0, paceTicksPerCell }
+      : { kind, target, path: [{ x: roundCoord(target.x), z: roundCoord(target.z) }], cursor: 0 };
+  }
   const diagnostics = diagnosticsFor(world);
   diagnostics.pathRequests += 1;
-  const path = cachedPath(world, { x: entity.x, z: entity.z }, target, entityFootprint(entity), extraBlocked, baseBlocked);
+  const domain = movementDomain(entity);
+  const path = cachedPath(world, { x: entity.x, z: entity.z }, target, entityFootprint(entity), extraBlocked, baseBlocked, domain === "water" ? "water" : "ground");
   diagnostics.maxPathLength = Math.max(diagnostics.maxPathLength, path.length);
-  if (extraBlocked.size === 0 && path.length === 0 && (entity.x !== Math.round(target.x) || entity.z !== Math.round(target.z))) {
+  if (extraBlocked.size === 0 && path.length === 0 && distance(entity, target) > 0.75) {
     diagnostics.pathFailures += 1;
   }
   return paceTicksPerCell ? { kind, target, path, cursor: 0, paceTicksPerCell } : { kind, target, path, cursor: 0 };
@@ -518,22 +614,30 @@ function reserveFormationPath(entity: Entity, path: Vec2[], corridorReservations
   if (reserved.size > 0) corridorReservations.set(entity.id, reserved);
 }
 
-function cachedPath(world: WorldState, start: Vec2, target: Vec2, footprint: number, extraBlocked = new Set<string>(), baseBlocked?: Set<string>) {
+function cachedPath(
+  world: WorldState,
+  start: Vec2,
+  target: Vec2,
+  footprint: number,
+  extraBlocked = new Set<string>(),
+  baseBlocked?: Set<string>,
+  domain: "ground" | "water" = "ground",
+) {
   const sx = Math.round(start.x);
   const sz = Math.round(start.z);
   const gx = Math.round(target.x);
   const gz = Math.round(target.z);
   let blocked = new Set(baseBlocked ?? staticBlockedCells(world));
   for (const cell of extraBlocked) blocked.add(cell);
-  blocked = footprintAwareBlockedCells(world, blocked, footprint, extraBlocked.size === 0);
+  blocked = footprintAwareBlockedCells(world, blocked, footprint, extraBlocked.size === 0, domain);
   const diagnostics = diagnosticsFor(world);
   if (extraBlocked.size > 0) {
     diagnostics.pathSearches += 1;
-    return findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked });
+    return findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked, domain });
   }
 
   const cache = pathCacheFor(world);
-  const key = `${sx},${sz}->${gx},${gz}|${blockedSignature(blocked)}`;
+  const key = `${domain}|${sx},${sz}->${gx},${gz}|${blockedSignature(blocked)}`;
   const cached = cache.get(key);
   if (cached) {
     diagnostics.pathCacheHits += 1;
@@ -541,7 +645,7 @@ function cachedPath(world: WorldState, start: Vec2, target: Vec2, footprint: num
   }
 
   diagnostics.pathSearches += 1;
-  const path = findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked });
+  const path = findPathWithOptions(world.map, { x: sx, z: sz }, { x: gx, z: gz }, { blocked, domain });
   cache.set(key, clonePath(path));
   diagnostics.pathCacheSize = cache.size;
   return path;
@@ -559,36 +663,37 @@ function footprintBlockCacheFor(world: WorldState) {
 function terrainFootprintBlockCacheFor(world: WorldState) {
   let cache = terrainFootprintBlockCacheByWorld.get(world);
   if (!cache) {
-    cache = new Map();
+    cache = new Map<string, Set<string>>();
     terrainFootprintBlockCacheByWorld.set(world, cache);
   }
   return cache;
 }
 
-function terrainFootprintBlockedCells(world: WorldState, footprint: number) {
+function terrainFootprintBlockedCells(world: WorldState, footprint: number, domain: "ground" | "water") {
   const cache = terrainFootprintBlockCacheFor(world);
-  const cached = cache.get(footprint);
+  const cacheKey = `${domain}|${footprint}`;
+  const cached = cache.get(cacheKey);
   if (cached) return cached;
 
   const blocked = new Set<string>();
   for (let z = 0; z < world.map.size; z += 1) {
     for (let x = 0; x < world.map.size; x += 1) {
-      if (!isPassable(world.map, x, z)) markCentersInvalidatedByCell(blocked, x, z, footprint, world.map.size);
+      if (!isPassable(world.map, x, z, domain)) markCentersInvalidatedByCell(blocked, x, z, footprint, world.map.size);
       else if (footprintCells({ x, z }, footprint).some((cell) => !inBounds(cell.x, cell.z, world.map.size))) blocked.add(`${x},${z}`);
     }
   }
-  cache.set(footprint, blocked);
+  cache.set(cacheKey, blocked);
   return blocked;
 }
 
-function footprintAwareBlockedCells(world: WorldState, blocked: Set<string>, footprint: number, cacheable = true) {
+function footprintAwareBlockedCells(world: WorldState, blocked: Set<string>, footprint: number, cacheable = true, domain: "ground" | "water" = "ground") {
   if (footprint <= 1) return blocked;
   const cache = cacheable ? footprintBlockCacheFor(world) : undefined;
-  const signature = cacheable ? `${footprint}|${blockedSignature(blocked)}` : undefined;
+  const signature = cacheable ? `${domain}|${footprint}|${blockedSignature(blocked)}` : undefined;
   const cached = signature ? cache?.get(signature) : undefined;
   if (cached) return cached;
 
-  const expanded = new Set(terrainFootprintBlockedCells(world, footprint));
+  const expanded = new Set(terrainFootprintBlockedCells(world, footprint, domain));
   for (const cell of blocked) {
     const [x, z] = cell.split(",").map(Number);
     if (Number.isFinite(x) && Number.isFinite(z)) markCentersInvalidatedByCell(expanded, x, z, footprint, world.map.size);
@@ -639,7 +744,7 @@ function assignFormationTargets(world: WorldState, units: Entity[], target: Vec2
       x: Math.round(target.x + relative.x),
       z: Math.round(target.z + relative.z),
     };
-    const candidate = nearestFormationCell(world, preferred, target, entityFootprint(unit), staticBlocked, assigned);
+    const candidate = nearestFormationCell(world, preferred, target, entityFootprint(unit), staticBlocked, assigned, movementDomain(unit));
     result.set(unit.id, candidate);
     for (const cell of footprintCellKeys(candidate, entityFootprint(unit))) assigned.add(cell);
   }
@@ -653,6 +758,7 @@ function nearestFormationCell(
   footprint: number,
   staticBlocked: Set<string>,
   assigned: Set<string>,
+  domain: CombatDomain = "ground",
 ) {
   let best: Vec2 | undefined;
   let bestScore = Number.POSITIVE_INFINITY;
@@ -662,7 +768,7 @@ function nearestFormationCell(
         const ring = Math.max(Math.abs(x - preferred.x), Math.abs(z - preferred.z));
         if (ring !== radius) continue;
         const point = { x, z };
-        if (!formationFootprintOpen(world, point, footprint, staticBlocked, assigned)) continue;
+        if (!formationFootprintOpen(world, point, footprint, staticBlocked, assigned, domain)) continue;
         const score = Math.hypot(x - preferred.x, z - preferred.z) * 10 + Math.hypot(x - commandTarget.x, z - commandTarget.z);
         if (score < bestScore) {
           best = point;
@@ -675,10 +781,17 @@ function nearestFormationCell(
   return { x: Math.round(commandTarget.x), z: Math.round(commandTarget.z) };
 }
 
-function formationFootprintOpen(world: WorldState, center: Vec2, footprint: number, staticBlocked: Set<string>, assigned: Set<string>) {
+function formationFootprintOpen(
+  world: WorldState,
+  center: Vec2,
+  footprint: number,
+  staticBlocked: Set<string>,
+  assigned: Set<string>,
+  domain: CombatDomain = "ground",
+) {
   for (const cell of footprintCells(center, footprint)) {
     const key = pathCellKey(cell);
-    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || assigned.has(key)) return false;
+    if (!isPassable(world.map, cell.x, cell.z, domain) || staticBlocked.has(key) || assigned.has(key)) return false;
   }
   return true;
 }
@@ -815,20 +928,22 @@ function enqueueProduction(world: WorldState, playerId: PlayerId, producerId: En
   return "OK";
 }
 
-function enqueueUpgrade(world: WorldState, playerId: PlayerId, producerId: EntityId): ResultCode {
+function enqueueUpgrade(world: WorldState, playerId: PlayerId, producerId: EntityId, upgradeId: UpgradeId): ResultCode {
   const producer = world.entities.get(producerId);
   const player = world.players[playerId];
-  if (!producer || producer.playerId !== playerId || producer.defId !== "assembly_dock") return "NO_PRODUCTION";
-  if (player.upgrades.reinforced_permit) return "ALREADY_RESEARCHED";
-  if (!hasBuilding(world, playerId, "tech_foundry")) return "MISSING_PREREQUISITE";
-  if (player.resources < 900) return "INSUFFICIENT_RESOURCES";
-  player.resources -= 900;
+  const technology = technologyFor(upgradeId);
+  if (!producer || producer.playerId !== playerId || producer.defId !== "tech_foundry") return "NO_PRODUCTION";
+  if (player.upgrades[upgradeId] || producer.queue.some((item) => item.id === upgradeId)) return "ALREADY_RESEARCHED";
+  if (!technology.prerequisites.every((prerequisite) => hasBuilding(world, playerId, prerequisite))) return "MISSING_PREREQUISITE";
+  if (!(technology.upgradePrerequisites ?? []).every((prerequisite) => player.upgrades[prerequisite])) return "MISSING_PREREQUISITE";
+  if (player.resources < technology.cost) return "INSUFFICIENT_RESOURCES";
+  player.resources -= technology.cost;
   producer.queue.push({
-    id: "reinforced_permit",
-    remainingTicks: 900,
-    totalTicks: 900,
+    id: upgradeId,
+    remainingTicks: technology.researchTicks,
+    totalTicks: technology.researchTicks,
     kind: "upgrade",
-    paidCost: 900,
+    paidCost: technology.cost,
     progressMilli: 0,
   });
   return "OK";
@@ -855,7 +970,8 @@ function setRallyPoint(world: WorldState, playerId: PlayerId, producerId: Entity
   const producer = world.entities.get(producerId);
   if (!producer || producer.playerId !== playerId || !producer.completed || producer.defId === "silt_vein") return "NOT_OWNED";
   const def = definitions[producer.defId];
-  if (!def.canProduce || !isPassable(world.map, Math.round(target.x), Math.round(target.z))) return "INVALID_TARGET";
+  const rallyCell = { x: Math.round(target.x), z: Math.round(target.z) };
+  if (!def.canProduce || (!isPassable(world.map, rallyCell.x, rallyCell.z) && !isPassable(world.map, rallyCell.x, rallyCell.z, "water"))) return "INVALID_TARGET";
   producer.rally = { x: Math.round(target.x), z: Math.round(target.z) };
   return "OK";
 }
@@ -864,7 +980,7 @@ function repairBuilding(world: WorldState, playerId: PlayerId, targetId: EntityI
   const target = world.entities.get(targetId);
   if (!target || target.playerId !== playerId || target.kind !== "building" || !target.completed || target.defId === "silt_vein") return "NOT_OWNED";
   const def = definitions[target.defId];
-  const missingHp = def.hp - target.hp;
+  const missingHp = buildingMaxHitPoints(world, target) - target.hp;
   if (missingHp <= 0) return "INVALID_TARGET";
   const player = world.players[playerId];
   if (player.resources <= 0) return "INSUFFICIENT_RESOURCES";
@@ -954,11 +1070,16 @@ function constructionNetworkRange(entity: Entity) {
 
 function updateOrders(world: WorldState) {
   const staticBlocked = staticBlockedCells(world);
-  const occupied = dynamicUnitCells(world);
+  const occupiedByDomain = {
+    ground: dynamicUnitCells(world, "ground"),
+    water: dynamicUnitCells(world, "water"),
+    air: new Set<string>(),
+  };
   const reserved: TrafficReservations = new Map();
   for (const entity of trafficSortedUnits(world)) {
     if (!world.entities.has(entity.id)) continue;
     if (!entity.completed || entity.kind !== "unit") continue;
+    const occupied = occupiedByDomain[movementDomain(entity)];
     if (entity.cooldown && entity.cooldown > 0) entity.cooldown -= 1;
     tickNavigationState(entity);
     if (entity.order.kind === "idle" && entity.movement) {
@@ -975,6 +1096,12 @@ function updateOrders(world: WorldState) {
         entity.order = { kind: "gather", targetId: resource.id, phase: "to_node", timer: 0 };
       }
     }
+    if (isAirUnit(entity)) {
+      if (entity.order.kind === "attack") followAttackTarget(world, entity, staticBlocked, occupied, reserved);
+      if (entity.order.kind === "move" || entity.order.kind === "attackMove") followAirPath(entity);
+      updateEntityFacing(world, entity);
+      continue;
+    }
     if (entity.order.kind === "attack" && shouldResumeAttackMove(world, entity)) {
       resumeAttackMove(world, entity);
     }
@@ -983,7 +1110,9 @@ function updateOrders(world: WorldState) {
     }
     if (entity.order.kind === "move" || entity.order.kind === "attackMove") {
       if (entity.order.kind === "attackMove") {
-        const target = nearestEnemy(world, entity, 8);
+        const def = definitions[entity.defId as DefinitionId];
+        const weapon = def.weaponId ? weaponForEntity(world, entity, weapons[def.weaponId]) : undefined;
+        const target = weapon ? nearestEnemy(world, entity, 8, weapon) : undefined;
         if (target) {
           stopMovement(entity);
           entity.order = { kind: "attack", targetId: target.id, resumeAttackMove: cloneAttackMoveIntent(entity.order) };
@@ -1002,6 +1131,10 @@ function updateOrders(world: WorldState) {
 
 function followPath(world: WorldState, entity: Entity, staticBlocked: Set<string>, occupied: Set<string>, reserved: TrafficReservations) {
   if (entity.order.kind !== "move" && entity.order.kind !== "attackMove") return;
+  if (isAirUnit(entity)) {
+    followAirPath(entity);
+    return;
+  }
   let advancedExistingSegment = false;
   if (entity.movement) {
     advancedExistingSegment = true;
@@ -1032,10 +1165,22 @@ function followPath(world: WorldState, entity: Entity, staticBlocked: Set<string
   if (!advancedExistingSegment) advanceActiveMovement(entity, occupied);
 }
 
+function followAirPath(entity: Entity) {
+  if (entity.order.kind !== "move" && entity.order.kind !== "attackMove") return;
+  if (entity.movement && !advanceActiveMovement(entity, new Set())) return;
+  if (distance(entity, entity.order.target) <= 0.6) {
+    entity.order = { kind: "idle" };
+    return;
+  }
+  const target = { x: roundCoord(entity.order.target.x), z: roundCoord(entity.order.target.z) };
+  beginMovementSegment(entity, target, definitions[entity.defId as DefinitionId].speedTicksPerCell ?? 5, new Set(), "path");
+  advanceActiveMovement(entity, new Set());
+}
+
 function shouldResumeAttackMove(world: WorldState, entity: Entity) {
   if (entity.order.kind !== "attack" || !entity.order.resumeAttackMove) return false;
   const target = world.entities.get(entity.order.targetId);
-  if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) return true;
+  if (!target || target.kind === "resource" || !target.completed || areAllied(world, entity.playerId, target.playerId)) return true;
   return distance(entity, target) > 9;
 }
 
@@ -1049,12 +1194,16 @@ function resumeAttackMove(world: WorldState, entity: Entity) {
 function followAttackTarget(world: WorldState, entity: Entity, staticBlocked: Set<string>, occupied: Set<string>, reserved: TrafficReservations) {
   if (entity.order.kind !== "attack") return;
   const target = world.entities.get(entity.order.targetId);
-  if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) {
+  if (!target || target.kind === "resource" || !target.completed || areAllied(world, entity.playerId, target.playerId)) {
     clearTrafficBlock(entity);
     return;
   }
   const def = definitions[entity.defId as DefinitionId];
   const weapon = def.weaponId ? weapons[def.weaponId] : undefined;
+  if (weapon && !weaponCanTarget(weapon, target)) {
+    clearTrafficBlock(entity);
+    return;
+  }
   if (!weapon || distance(entity, target) <= weapon.range) {
     clearTrafficBlock(entity);
     return;
@@ -1128,7 +1277,11 @@ function updateGather(world: WorldState, harvester: Entity, staticBlocked: Set<s
     clearTrafficBlock(harvester);
     harvester.order.timer -= 1;
     if (harvester.order.timer <= 0) {
-      world.players[harvester.playerId as PlayerId].resources += harvester.cargo ?? 0;
+      const player = world.players[harvester.playerId as PlayerId];
+      const factionBonus = factionFor(player.factionId).harvesterIncomeMilli;
+      const logisticsBonus = player.upgrades.field_logistics ? 1100 : 1000;
+      const cargo = harvester.cargo ?? 0;
+      player.resources += Math.floor((cargo * factionBonus * logisticsBonus) / 1_000_000);
       harvester.cargo = 0;
       harvester.order.phase = "to_node";
     }
@@ -1181,6 +1334,10 @@ function stepTowardTarget(
   occupied: Set<string>,
   reserved: TrafficReservations,
 ) {
+  if (isAirUnit(entity)) {
+    followAirTarget(entity, target);
+    return;
+  }
   let advancedExistingSegment = false;
   if (entity.movement) {
     advancedExistingSegment = true;
@@ -1189,6 +1346,13 @@ function stepTowardTarget(
   }
   const move = makeMoveOrder(world, entity, target, "move", undefined, staticBlocked);
   if (move.kind === "move") stepTowardOnPath(world, entity, move.path, target, staticBlocked, occupied, reserved, !advancedExistingSegment);
+}
+
+function followAirTarget(entity: Entity, target: Vec2) {
+  if (entity.movement && !advanceActiveMovement(entity, new Set())) return;
+  const next = { x: roundCoord(target.x), z: roundCoord(target.z) };
+  beginMovementSegment(entity, next, definitions[entity.defId as DefinitionId].speedTicksPerCell ?? 5, new Set(), "path");
+  advanceActiveMovement(entity, new Set());
 }
 
 function stepTowardOnPath(
@@ -1213,10 +1377,10 @@ function stepTowardOnPath(
   if (advanceImmediately) advanceActiveMovement(entity, occupied);
 }
 
-function dynamicUnitCells(world: WorldState) {
+function dynamicUnitCells(world: WorldState, domain: "ground" | "water" = "ground") {
   const occupied = new Set<string>();
   for (const entity of world.entities.values()) {
-    if (entity.kind === "unit" && entity.completed) {
+    if (entity.kind === "unit" && entity.completed && movementDomain(entity) === domain) {
       for (const cell of occupiedCellKeys(entity)) occupied.add(cell);
     }
   }
@@ -1246,7 +1410,7 @@ function crushEnemyPersonnelInFootprint(world: WorldState, crusher: Entity, next
   if (!canCrushPersonnel(crusher)) return;
   const nextCells = new Set(footprintCellKeys(next, entityFootprint(crusher)));
   const targets = sortedEntities(world).filter((candidate) => {
-    if (candidate.playerId === 0 || candidate.playerId === crusher.playerId || candidate.kind !== "unit" || !candidate.completed) return false;
+    if (candidate.playerId === 0 || areAllied(world, crusher.playerId, candidate.playerId) || candidate.kind !== "unit" || !candidate.completed) return false;
     if (candidate.defId === "silt_vein" || definitions[candidate.defId].armor !== "personnel") return false;
     return [...occupiedCellKeys(candidate)].some((cell) => nextCells.has(cell));
   });
@@ -1416,7 +1580,7 @@ function classifyMoveBlocker(
 function friendlyReservationBlockerForMove(world: WorldState, entity: Entity, next: Vec2, reserved: TrafficReservations) {
   const ownerId = reservationOwnerForMove(entity, next, reserved);
   const blocker = ownerId ? world.entities.get(ownerId) : undefined;
-  if (!blocker || blocker.id === entity.id || blocker.kind !== "unit" || !blocker.completed || blocker.playerId !== entity.playerId) return undefined;
+  if (!blocker || blocker.id === entity.id || blocker.kind !== "unit" || !blocker.completed || !areFriendlyForTraffic(world, blocker.playerId, entity.playerId)) return undefined;
   return blocker;
 }
 
@@ -1437,7 +1601,7 @@ function friendlyBlockerForMove(world: WorldState, entity: Entity, next: Vec2) {
   const nextCells = new Set(footprintCellKeys(next, entityFootprint(entity)));
   const ownCells = occupiedCellKeys(entity);
   return sortedEntities(world).find((candidate) => {
-    if (candidate.id === entity.id || candidate.kind !== "unit" || !candidate.completed || candidate.playerId !== entity.playerId) return false;
+    if (candidate.id === entity.id || candidate.kind !== "unit" || !candidate.completed || !areFriendlyForTraffic(world, candidate.playerId, entity.playerId)) return false;
     for (const cell of occupiedCellKeys(candidate)) {
       if (nextCells.has(cell) && !ownCells.has(cell)) return true;
     }
@@ -1466,6 +1630,7 @@ function requestIdleBlockerYield(
 ) {
   if (blocker.order.kind !== "idle" || blocker.movement) return false;
   if (blocker.defId === "silt_harvester") return false;
+  if ((navigationState(entity).yieldUntilTick ?? 0) > world.tick) return false;
   const yieldTarget = idleBlockerYieldTarget(world, entity, blocker, next, target, staticBlocked, occupied, reserved);
   if (!yieldTarget) return false;
   const blockerNavigation = navigationState(blocker);
@@ -1473,7 +1638,7 @@ function requestIdleBlockerYield(
   clearTrafficBlock(blocker);
   const def = definitions[blocker.defId as DefinitionId];
   const diagnostics = diagnosticsFor(world);
-  diagnostics.trafficYieldRequests += 1;
+  if (entity.playerId === 1) diagnostics.trafficYieldRequests += 1;
   diagnostics.trafficDetourSegments += 1;
   beginMovementSegment(blocker, yieldTarget, Math.max(2, Math.ceil((def.speedTicksPerCell ?? 8) * 0.75)), occupied, "detour");
   return true;
@@ -1592,7 +1757,7 @@ function trafficFootprintOpen(
 ) {
   for (const cell of footprintCells(center, entityFootprint(entity))) {
     const key = pathCellKey(cell);
-    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || reserved.has(key)) return false;
+    if (!isPassableForEntity(world, entity, cell.x, cell.z) || staticBlocked.has(key) || reserved.has(key)) return false;
     if (occupied.has(key) && !ownCells.has(key)) return false;
   }
   return true;
@@ -1764,11 +1929,11 @@ function cloneOrder(order: EntityOrder): EntityOrder {
 }
 
 function updateProduction(world: WorldState) {
-  for (const playerId of [1, 2] as PlayerId[]) {
+  for (const playerId of world.activePlayerIds) {
     const player = world.players[playerId];
     if (player.buildingQueue.length === 0) continue;
     const item = player.buildingQueue[0];
-    advanceQueueItem(item, player.powerEfficiency);
+    advanceQueueItem(item, aiProductionEfficiency(world, playerId, player.powerEfficiency));
     if (item.remainingTicks > 0) continue;
     player.buildingQueue.shift();
     const id = item.id as DefinitionId;
@@ -1781,14 +1946,15 @@ function updateProduction(world: WorldState) {
     const player = world.players[entity.playerId as PlayerId];
     const item = entity.queue[0];
     const baseEfficiency = entity.kind === "construction" ? 1000 : player.powerEfficiency;
-    const efficiency = item.kind === "unit" ? productionEfficiency(world, entity, baseEfficiency) : baseEfficiency;
+    const difficultyEfficiency = aiProductionEfficiency(world, entity.playerId as PlayerId, baseEfficiency);
+    const efficiency = item.kind === "unit" ? productionEfficiency(world, entity, difficultyEfficiency) : difficultyEfficiency;
     advanceQueueItem(item, efficiency);
     if (item.remainingTicks > 0) continue;
     entity.queue.shift();
     if (item.kind === "building") {
       entity.kind = "building";
       entity.completed = true;
-      entity.hp = definitions[entity.defId as DefinitionId].hp;
+      entity.hp = buildingMaxHitPoints(world, entity);
       pushEvent(world, "buildingComplete", "OK", entity.id, undefined, undefined, definitions[entity.defId as DefinitionId].label);
       if (entity.defId === "rectifier") {
         spawnRectifierHarvester(world, entity);
@@ -1800,8 +1966,10 @@ function updateProduction(world: WorldState) {
       unit.order = makeMoveOrder(world, unit, rally, "move");
       pushEvent(world, "unitReady", "OK", unit.id, undefined, undefined, definitions[item.id as DefinitionId].label);
     } else if (item.kind === "upgrade") {
-      world.players[entity.playerId as PlayerId].upgrades.reinforced_permit = true;
-      pushEvent(world, "upgradeComplete", "OK", entity.id, undefined, undefined, "重构许可");
+      const upgradeId = item.id as UpgradeId;
+      world.players[entity.playerId as PlayerId].upgrades[upgradeId] = true;
+      applyTechnologyEffect(world, entity.playerId as PlayerId, upgradeId);
+      pushEvent(world, "upgradeComplete", "OK", entity.id, undefined, undefined, technologyFor(upgradeId).label);
     }
   }
 }
@@ -1820,6 +1988,31 @@ function productionEfficiency(world: WorldState, producer: Entity, baseEfficienc
   return Math.floor((baseEfficiency * (1000 + bonusMilli)) / 1000);
 }
 
+function aiProductionEfficiency(world: WorldState, playerId: PlayerId, baseEfficiency: number) {
+  if (!world.players[playerId].isAi) return baseEfficiency;
+  return Math.floor((baseEfficiency * aiDifficultySettings[world.aiDifficulty].productionEfficiencyMilli) / 1000);
+}
+
+function buildingMaxHitPoints(world: WorldState, entity: Entity) {
+  const baseHp = definitions[entity.defId as DefinitionId].hp;
+  if (!isDefenseBuilding(entity.defId)) return baseHp;
+  return world.players[entity.playerId as PlayerId].upgrades.fortified_emplacement ? Math.floor(baseHp * 1.25) : baseHp;
+}
+
+function applyTechnologyEffect(world: WorldState, playerId: PlayerId, upgradeId: UpgradeId) {
+  if (upgradeId !== "fortified_emplacement") return;
+  for (const entity of world.entities.values()) {
+    if (entity.playerId !== playerId || !isDefenseBuilding(entity.defId) || !entity.completed) continue;
+    const baseHp = definitions[entity.defId as DefinitionId].hp;
+    const maxHp = buildingMaxHitPoints(world, entity);
+    entity.hp = Math.min(maxHp, Math.ceil((entity.hp / baseHp) * maxHp));
+  }
+}
+
+function isDefenseBuilding(defId: Entity["defId"]): defId is "cutoff_tower" | "flak_tower" | "missile_tower" {
+  return defId === "cutoff_tower" || defId === "flak_tower" || defId === "missile_tower";
+}
+
 function sameProducerCount(world: WorldState, producer: Entity) {
   if (producer.defId !== "barracks_pod" && producer.defId !== "assembly_dock") return 1;
   return sortedEntities(world).filter((entity) => entity.playerId === producer.playerId && entity.defId === producer.defId && entity.completed).length;
@@ -1828,16 +2021,17 @@ function sameProducerCount(world: WorldState, producer: Entity) {
 function productionSpawnPoint(world: WorldState, producer: Entity, unitId: DefinitionId, rally: Vec2) {
   const unitFootprint = unitFootprintForDefinition(unitId);
   const staticBlocked = staticBlockedCells(world);
-  const occupied = dynamicUnitCells(world);
+  const unitDomain = definitionMovementDomain(unitId);
+  const occupied = dynamicUnitCells(world, unitDomain === "air" ? "ground" : unitDomain);
   const candidates: Vec2[] = [];
-  const maxRadius = Math.max(6, entityFootprint(producer) + unitFootprint + 3);
+  const maxRadius = Math.max(16, entityFootprint(producer) + unitFootprint + 3);
 
   for (let radius = 1; radius <= maxRadius; radius += 1) {
     for (let dz = -radius; dz <= radius; dz += 1) {
       for (let dx = -radius; dx <= radius; dx += 1) {
         if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
         const candidate = { x: cellCoord(producer.x + dx), z: cellCoord(producer.z + dz) };
-        if (!productionFootprintOpen(world, candidate, unitFootprint, staticBlocked, occupied)) continue;
+        if (!productionFootprintOpen(world, candidate, unitFootprint, staticBlocked, occupied, unitDomain)) continue;
         candidates.push(candidate);
       }
     }
@@ -1862,10 +2056,17 @@ function unitFootprintForDefinition(unitId: DefinitionId) {
   return Math.max(1, Math.floor(definitions[unitId].footprint));
 }
 
-function productionFootprintOpen(world: WorldState, center: Vec2, footprint: number, staticBlocked: Set<string>, occupied: Set<string>) {
+function productionFootprintOpen(
+  world: WorldState,
+  center: Vec2,
+  footprint: number,
+  staticBlocked: Set<string>,
+  occupied: Set<string>,
+  domain: CombatDomain = "ground",
+) {
   for (const cell of footprintCells(center, footprint)) {
     const key = pathCellKey(cell);
-    if (!isPassable(world.map, cell.x, cell.z) || staticBlocked.has(key) || occupied.has(key)) return false;
+    if (!isPassable(world.map, cell.x, cell.z, domain) || staticBlocked.has(key) || occupied.has(key)) return false;
   }
   return true;
 }
@@ -1874,17 +2075,19 @@ function updateCombat(world: WorldState) {
   const damage = new Map<EntityId, number>();
   for (const entity of sortedEntities(world)) {
     if (!entity.completed || entity.kind === "resource") continue;
+    if (entity.kind === "building" && entity.cooldown && entity.cooldown > 0) entity.cooldown -= 1;
     if (entity.cooldown && entity.cooldown > 0) continue;
     const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
     if (!def?.weaponId) continue;
-    const weapon = weapons[def.weaponId];
+    const weapon = weaponForEntity(world, entity, weapons[def.weaponId]);
     let target: Entity | undefined;
     if (entity.order.kind === "attack") target = world.entities.get(entity.order.targetId);
-    target ??= nearestEnemy(world, entity, weapon.range);
-    if (!target || target.kind === "resource" || !target.completed || target.playerId === entity.playerId) continue;
+    if (target && !weaponCanTarget(weapon, target)) target = undefined;
+    target ??= nearestEnemy(world, entity, weapon.range, weapon);
+    if (!target || target.kind === "resource" || !target.completed || areAllied(world, entity.playerId, target.playerId) || !weaponCanTarget(weapon, target)) continue;
     if (distance(entity, target) > weapon.range) {
       if (entity.kind === "unit") {
-        if (entity.order.kind === "attack" && entity.order.resumeAttackMove) continue;
+        if (entity.order.kind === "attack" && (entity.order.resumeAttackMove || entity.order.autoJoin)) continue;
         stopMovement(entity);
         entity.order = makeMoveOrder(world, entity, { x: target.x, z: target.z }, "attackMove");
       }
@@ -1897,6 +2100,7 @@ function updateCombat(world: WorldState) {
     const value = Math.floor(weapon.damage * multiplier);
     damage.set(target.id, (damage.get(target.id) ?? 0) + value);
     pushEvent(world, "weaponFire", "OK", entity.id, target.id, value, def.weaponId);
+    joinNearbyCombat(world, entity, target);
     const efficiency = entity.kind === "building" ? world.players[entity.playerId as PlayerId].powerEfficiency : 1000;
     entity.cooldown = Math.ceil((weapon.cooldownTicks * 1000) / Math.max(1, efficiency));
   }
@@ -1909,11 +2113,56 @@ function updateCombat(world: WorldState) {
   }
 }
 
+function joinNearbyCombat(world: WorldState, attacker: Entity, target: Entity) {
+  const sides = attacker.playerId === target.playerId ? [attacker.playerId] : [attacker.playerId, target.playerId];
+  for (const playerId of sides) {
+    const supportTarget = playerId === attacker.playerId ? target : attacker;
+    for (const candidate of sortedEntities(world)) {
+      if (
+        candidate.id === attacker.id ||
+        candidate.id === target.id ||
+        candidate.playerId !== playerId ||
+        candidate.kind !== "unit" ||
+        !candidate.completed ||
+        (distance(candidate, attacker) > COMBAT_SUPPORT_RADIUS && distance(candidate, target) > COMBAT_SUPPORT_RADIUS)
+      ) {
+        continue;
+      }
+
+      const candidateDef = definitions[candidate.defId as DefinitionId];
+      if (!candidateDef.weaponId) continue;
+      const candidateWeapon = weaponForEntity(world, candidate, weapons[candidateDef.weaponId]);
+      if (!weaponCanTarget(candidateWeapon, supportTarget)) continue;
+
+      if (candidate.order.kind === "attack") continue;
+      if (candidate.order.kind !== "idle" && candidate.order.kind !== "move" && candidate.order.kind !== "attackMove") continue;
+
+      const resumeAttackMove = candidate.order.kind === "attackMove" ? cloneAttackMoveIntent(candidate.order) : undefined;
+      stopMovement(candidate);
+      candidate.order = resumeAttackMove
+        ? { kind: "attack", targetId: supportTarget.id, resumeAttackMove, autoJoin: true }
+        : { kind: "attack", targetId: supportTarget.id, autoJoin: true };
+      pushEvent(world, "combatSupport", "OK", candidate.id, supportTarget.id, undefined, "附近单位加入战斗");
+    }
+  }
+}
+
 function isWeaponAimedAt(entity: Entity, target: Entity) {
   if (entity.kind !== "unit") return true;
   const desired = headingBetween(entity, target);
   const current = hasIndependentTurret(entity) ? entity.turretHeading ?? entity.bodyHeading ?? desired : entity.bodyHeading ?? desired;
   return Math.abs(normalizeAngle(desired - current)) <= aimTolerance(entity);
+}
+
+function weaponForEntity(world: WorldState, entity: Entity, baseWeapon: (typeof weapons)[string]) {
+  if (!isDefenseBuilding(entity.defId)) return baseWeapon;
+  const upgrades = world.players[entity.playerId as PlayerId].upgrades;
+  return {
+    ...baseWeapon,
+    range: baseWeapon.range + (upgrades.linked_fire_control ? 2 : 0),
+    damage: Math.floor(baseWeapon.damage * (upgrades.linked_fire_control ? 1.15 : 1)),
+    cooldownTicks: Math.max(1, Math.floor(baseWeapon.cooldownTicks * (upgrades.pulse_overdrive ? 0.8 : 1))),
+  };
 }
 
 function aimTolerance(entity: Entity) {
@@ -1934,13 +2183,14 @@ function commitDeaths(world: WorldState) {
 }
 
 function recalcPower(world: WorldState) {
-  for (const playerId of [1, 2] as PlayerId[]) {
+  for (const playerId of world.activePlayerIds) {
     let supply = 0;
     let demand = 0;
     for (const entity of world.entities.values()) {
       if (entity.playerId !== playerId || !entity.completed || entity.defId === "silt_vein") continue;
       const def = definitions[entity.defId];
-      supply += def.powerSupply ?? 0;
+      const factionSupplyBonus = entity.defId === "power_array" ? factionFor(world.players[playerId].factionId).powerSupplyMilli : 1000;
+      supply += Math.floor(((def.powerSupply ?? 0) * factionSupplyBonus) / 1000);
       demand += def.powerDemand ?? 0;
     }
     const efficiency = demand === 0 ? 1000 : Math.max(350, Math.min(1000, Math.floor((supply * 1000) / demand)));
@@ -1951,8 +2201,11 @@ function recalcPower(world: WorldState) {
 }
 
 function runAi(world: WorldState) {
-  if (world.tick % 20 !== 0 || world.result !== "running") return;
-  const playerId: PlayerId = 2;
+  if (world.tick % aiDifficultySettings[world.aiDifficulty].decisionIntervalTicks !== 0 || world.result !== "running") return;
+  for (const playerId of world.activePlayerIds.filter((id) => world.players[id].isAi)) runAiForPlayer(world, playerId);
+}
+
+function runAiForPlayer(world: WorldState, playerId: PlayerId) {
   const player = world.players[playerId];
   const entities = [...world.entities.values()].filter((entity) => entity.playerId === playerId && entity.completed);
   const units = entities.filter((entity) => entity.kind === "unit" && entity.defId !== "silt_harvester");
@@ -1961,8 +2214,18 @@ function runAi(world: WorldState) {
   const dock = entities.find((entity) => entity.defId === "assembly_dock");
   const spire = entities.find((entity) => entity.defId === "watch_spire");
   const tech = entities.find((entity) => entity.defId === "tech_foundry");
+  const flak = entities.find((entity) => entity.defId === "flak_tower");
+  const missile = entities.find((entity) => entity.defId === "missile_tower");
+  const airUnits = entities.filter((entity) => entity.defId === "sky_lancer");
+  const waterUnits = entities.filter((entity) => entity.defId === "tide_cutter");
+  const magneticSoldiers = entities.filter((entity) => entity.defId === "magnetic_soldier");
+  const machineGunners = entities.filter((entity) => entity.defId === "machine_gunner");
+  const missileTroopers = entities.filter((entity) => entity.defId === "missile_trooper");
+  const militaryDogs = entities.filter((entity) => entity.defId === "military_dog");
+  const attackReadyUnits = units.filter((entity) => entity.defId !== "military_dog");
   const harvesters = entities.filter((entity) => entity.defId === "silt_harvester");
-  const resource = nearestResource(world, world.map.starts[2]);
+  const enemyThreat = enemyThreatProfile(world, playerId);
+  const resource = nearestResource(world, world.map.starts[playerId]);
 
   if (core) {
     aiPlaceReadyBuildings(world, playerId, core);
@@ -1974,58 +2237,110 @@ function runAi(world: WorldState) {
       logAiDecision(world, playerId, "idle_harvester", "assign_gather", player.resources, units);
     }
   }
+  // 只有主控枢纽的开局必须先完成整流站，否则 AI 会在没有采集收入时把初始资金排进产线并永久停摆。
+  if (core && harvesters.length === 0 && !hasOrPlansBuilding(world, playerId, "rectifier")) {
+    if (player.resources >= definitions.rectifier.cost) {
+      const at = aiBuildingPlacement(world, playerId, core, "rectifier");
+      if (at) {
+        aiPlanBuilding(world, playerId, "rectifier", at);
+        logAiDecision(world, playerId, "core_only_economy", "place_rectifier_first", player.resources, units);
+      }
+    }
+    return;
+  }
   if (core && !hasOrPlansBuilding(world, playerId, "power_array") && player.resources >= definitions.power_array.cost) {
-    aiPlanBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 5 });
-    logAiDecision(world, playerId, "missing_power", "place_power_array", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "power_array");
+    if (at) {
+      aiPlanBuilding(world, playerId, "power_array", at);
+      logAiDecision(world, playerId, "missing_power", "place_power_array", player.resources, units);
+    }
   }
   if (core && !barracks && !hasOrPlansBuilding(world, playerId, "barracks_pod") && player.resources >= definitions.barracks_pod.cost) {
-    aiPlanBuilding(world, playerId, "barracks_pod", { x: core.x - 5, z: core.z - 7 });
-    logAiDecision(world, playerId, "missing_infantry_producer", "place_barracks_pod", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "barracks_pod");
+    if (at) {
+      aiPlanBuilding(world, playerId, "barracks_pod", at);
+      logAiDecision(world, playerId, "missing_infantry_producer", "place_barracks_pod", player.resources, units);
+    }
   }
   if (core && barracks && !dock && !hasOrPlansBuilding(world, playerId, "assembly_dock") && player.resources >= definitions.assembly_dock.cost) {
-    aiPlanBuilding(world, playerId, "assembly_dock", { x: core.x - 9, z: core.z - 3 });
-    logAiDecision(world, playerId, "missing_vehicle_producer", "place_assembly_dock", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "assembly_dock");
+    if (at) {
+      aiPlanBuilding(world, playerId, "assembly_dock", at);
+      logAiDecision(world, playerId, "missing_vehicle_producer", "place_assembly_dock", player.resources, units);
+    }
   }
   if (core && dock && !spire && !hasOrPlansBuilding(world, playerId, "watch_spire") && player.resources >= definitions.watch_spire.cost) {
-    aiPlanBuilding(world, playerId, "watch_spire", { x: core.x - 11, z: core.z + 4 });
-    logAiDecision(world, playerId, "missing_command_radar", "place_watch_spire", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "watch_spire");
+    if (at) {
+      aiPlanBuilding(world, playerId, "watch_spire", at);
+      logAiDecision(world, playerId, "missing_command_radar", "place_watch_spire", player.resources, units);
+    }
+  }
+  if (core && spire && !flak && !hasOrPlansBuilding(world, playerId, "flak_tower") && player.resources >= definitions.flak_tower.cost) {
+    const at = aiBuildingPlacement(world, playerId, core, "flak_tower");
+    if (at) {
+      aiPlanBuilding(world, playerId, "flak_tower", at);
+      logAiDecision(world, playerId, "missing_air_defense", "place_flak_tower", player.resources, units);
+    }
   }
   if (core && dock && spire && !tech && !hasOrPlansBuilding(world, playerId, "tech_foundry") && player.resources >= definitions.tech_foundry.cost) {
-    aiPlanBuilding(world, playerId, "tech_foundry", { x: core.x - 12, z: core.z - 8 });
-    logAiDecision(world, playerId, "missing_tech_foundry", "place_tech_foundry", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "tech_foundry");
+    if (at) {
+      aiPlanBuilding(world, playerId, "tech_foundry", at);
+      logAiDecision(world, playerId, "missing_tech_foundry", "place_tech_foundry", player.resources, units);
+    }
   }
-  if (tech && !player.upgrades.reinforced_permit && !dock?.queue.some((item) => item.id === "reinforced_permit") && dock && player.resources >= 900) {
-    enqueueUpgrade(world, playerId, dock.id);
+  if (tech && !player.upgrades.reinforced_permit && !tech.queue.some((item) => item.kind === "upgrade") && player.resources >= 900) {
+    enqueueUpgrade(world, playerId, tech.id, "reinforced_permit");
     logAiDecision(world, playerId, "tech_ready", "research_reinforced_permit", player.resources, units);
   }
+  if (core && tech && !missile && !hasOrPlansBuilding(world, playerId, "missile_tower") && player.resources >= definitions.missile_tower.cost) {
+    const at = aiBuildingPlacement(world, playerId, core, "missile_tower");
+    if (at) {
+      aiPlanBuilding(world, playerId, "missile_tower", at);
+      logAiDecision(world, playerId, "missing_all_domain_defense", "place_missile_tower", player.resources, units);
+    }
+  }
   if (barracks && barracks.queue.length < 2) {
-    const unitId = units.length % 3 === 0 ? "anchor_squad" : "vector_team";
-    if (player.resources >= definitions[unitId].cost) {
+    const unitId = chooseAiBarracksUnit(world, playerId, barracks, {
+      spire: Boolean(spire),
+      militaryDogs: militaryDogs.length,
+      magneticSoldiers: magneticSoldiers.length,
+      machineGunners: machineGunners.length,
+      missileTroopers: missileTroopers.length,
+      unitCount: units.length,
+      enemyThreat,
+    });
+    if (unitId) {
       enqueueProduction(world, playerId, barracks.id, unitId);
       logAiDecision(world, playerId, "barracks_queue_open", `produce_${unitId}`, player.resources, units);
     }
   }
   if (dock && dock.queue.length < 2) {
-    const unitId =
-      harvesters.length < 2 && player.resources >= definitions.silt_harvester.cost
-        ? "silt_harvester"
-        : player.upgrades.reinforced_permit && player.resources >= definitions.bulwark_car.cost
-          ? "bulwark_car"
-          : units.length > 5
-            ? "mantle_tank"
-            : "line_skiff";
-    if (player.resources >= definitions[unitId].cost) {
+    const unitId = chooseAiDockUnit(world, playerId, dock, {
+      spire: Boolean(spire),
+      airUnits: airUnits.length,
+      waterUnits: waterUnits.length,
+      harvesters: harvesters.length,
+      unitCount: units.length,
+      reinforcedPermit: player.upgrades.reinforced_permit,
+      enemyThreat,
+    });
+    if (unitId) {
       enqueueProduction(world, playerId, dock.id, unitId);
       logAiDecision(world, playerId, "dock_queue_open", `produce_${unitId}`, player.resources, units);
     }
   }
   const pressureWaveOrdered = maybeLaunchPressureWave(world, playerId, player, units);
   if (player.powerDemand > player.powerSupply && core && player.resources >= definitions.power_array.cost && !player.buildingQueue.some((item) => item.id === "power_array")) {
-    aiPlanBuilding(world, playerId, "power_array", { x: core.x - 7, z: core.z + 9 });
-    logAiDecision(world, playerId, "low_power", "place_power_array", player.resources, units);
+    const at = aiBuildingPlacement(world, playerId, core, "power_array", 9);
+    if (at) {
+      aiPlanBuilding(world, playerId, "power_array", at);
+      logAiDecision(world, playerId, "low_power", "place_power_array", player.resources, units);
+    }
   }
-  if (!pressureWaveOrdered && (units.length >= 8 || world.tick > 7 * 60 * TICKS_PER_SECOND)) {
-    const target = world.map.starts[1];
+  if (!pressureWaveOrdered && (attackReadyUnits.length >= aiDifficultySettings[world.aiDifficulty].attackUnitThreshold || world.tick > 7 * 60 * TICKS_PER_SECOND)) {
+    const target = pressureWaveTarget(world, playerId);
     let ordered = 0;
     for (const unit of units) {
       if (unit.order.kind === "idle") {
@@ -2037,12 +2352,128 @@ function runAi(world: WorldState) {
   }
 }
 
+type AiThreatProfile = {
+  personnel: number;
+  light: number;
+  heavy: number;
+  air: number;
+  water: number;
+};
+
+function enemyThreatProfile(world: WorldState, playerId: PlayerId): AiThreatProfile {
+  const profile: AiThreatProfile = { personnel: 0, light: 0, heavy: 0, air: 0, water: 0 };
+  for (const intel of updateAiIntel(world, playerId).values()) {
+    const def = definitions[intel.defId];
+    const armor = def.armor;
+    if (armor === "personnel" || armor === "light" || armor === "heavy") profile[armor] += 1;
+    if (def.domain === "air") profile.air += 1;
+    if (def.domain === "water") profile.water += 1;
+  }
+  return profile;
+}
+
+function updateAiIntel(world: WorldState, playerId: PlayerId) {
+  let intelByPlayer = aiIntelByWorld.get(world);
+  if (!intelByPlayer) {
+    intelByPlayer = new Map();
+    aiIntelByWorld.set(world, intelByPlayer);
+  }
+  let known = intelByPlayer.get(playerId);
+  if (!known) {
+    known = new Map();
+    intelByPlayer.set(playerId, known);
+  }
+  const observers = [...world.entities.values()].filter((entity) => entity.playerId === playerId && entity.completed);
+  for (const entity of sortedEntities(world)) {
+    if (entity.playerId === 0 || entity.playerId === playerId || entity.kind !== "unit" || entity.defId === "silt_harvester" || !entity.completed || areAllied(world, playerId, entity.playerId)) continue;
+    if (entityVisibleToPlayer(world, playerId, entity, observers)) known.set(entity.id, { defId: entity.defId as DefinitionId, lastSeenTick: world.tick });
+  }
+  for (const [entityId, intel] of known) {
+    const entity = world.entities.get(entityId);
+    if (!entity || entity.playerId === playerId || entity.kind !== "unit" || world.tick - intel.lastSeenTick > AI_INTEL_MEMORY_TICKS) known.delete(entityId);
+  }
+  return known;
+}
+
+function entityVisibleToPlayer(world: WorldState, playerId: PlayerId, target: Entity, observers: Entity[]) {
+  const targetX = cellCoord(target.x);
+  const targetZ = cellCoord(target.z);
+  return observers.some((entity) => {
+    const vision = entityVision(world, entity, playerId);
+    return Math.hypot(cellCoord(entity.x) - targetX, cellCoord(entity.z) - targetZ) <= vision;
+  });
+}
+
+function chooseAiBarracksUnit(
+  world: WorldState,
+  playerId: PlayerId,
+  producer: Entity,
+  state: {
+    spire: boolean;
+    militaryDogs: number;
+    magneticSoldiers: number;
+    machineGunners: number;
+    missileTroopers: number;
+    unitCount: number;
+    enemyThreat: AiThreatProfile;
+  },
+): DefinitionId | undefined {
+  const candidates: DefinitionId[] = [];
+  if (world.aiDifficulty === "hard" && state.militaryDogs === 0) candidates.push("military_dog");
+  if (state.enemyThreat.air > 0 && state.spire) candidates.push("missile_trooper");
+  if (state.enemyThreat.heavy > 0) {
+    if (state.spire) candidates.push("magnetic_soldier", "missile_trooper");
+    candidates.push("anchor_squad");
+  }
+  if (state.enemyThreat.personnel >= 3 && state.spire) candidates.push("machine_gunner");
+  if (state.spire && state.magneticSoldiers === 0) candidates.push("magnetic_soldier");
+  if (state.spire && state.machineGunners === 0) candidates.push("machine_gunner");
+  if (state.spire && state.missileTroopers === 0) candidates.push("missile_trooper");
+  candidates.push(state.unitCount % 3 === 0 ? "anchor_squad" : "vector_team", "vector_team", "anchor_squad");
+  return firstAffordableAiUnit(world, playerId, producer, candidates);
+}
+
+function chooseAiDockUnit(
+  world: WorldState,
+  playerId: PlayerId,
+  producer: Entity,
+  state: {
+    spire: boolean;
+    airUnits: number;
+    waterUnits: number;
+    harvesters: number;
+    unitCount: number;
+    reinforcedPermit: boolean;
+    enemyThreat: AiThreatProfile;
+  },
+): DefinitionId | undefined {
+  const candidates: DefinitionId[] = [];
+  if (state.harvesters < 2) candidates.push("silt_harvester");
+  if (state.enemyThreat.air > 0 && state.spire && state.airUnits === 0) candidates.push("sky_lancer");
+  if (state.enemyThreat.water > 0 && state.waterUnits === 0) candidates.push("tide_cutter");
+  if (state.reinforcedPermit && state.enemyThreat.heavy > 0) candidates.push("bulwark_car");
+  if (state.enemyThreat.heavy > 0 || state.unitCount > 5) candidates.push("mantle_tank");
+  candidates.push("line_skiff");
+  return firstAffordableAiUnit(world, playerId, producer, candidates);
+}
+
+function firstAffordableAiUnit(world: WorldState, playerId: PlayerId, producer: Entity, candidates: DefinitionId[]) {
+  const producerDef = definitions[producer.defId as DefinitionId];
+  for (const unitId of [...new Set(candidates)]) {
+    const unitDef = definitions[unitId];
+    if (!producerDef.canProduce?.includes(unitId) || !hasPrerequisites(world, playerId, unitId) || world.players[playerId].resources < unitDef.cost) continue;
+    return unitId;
+  }
+  return undefined;
+}
+
 function maybeLaunchPressureWave(world: WorldState, playerId: PlayerId, player: PlayerState, units: Entity[]) {
-  if (world.tick < AI_FIRST_PRESSURE_WAVE_TICK) return false;
-  if ((world.tick - AI_FIRST_PRESSURE_WAVE_TICK) % AI_PRESSURE_WAVE_INTERVAL_TICKS !== 0) return false;
+  const { firstPressureWaveTicks, pressureWaveIntervalTicks } = aiDifficultySettings[world.aiDifficulty];
+  if (world.tick < firstPressureWaveTicks) return false;
+  if ((world.tick - firstPressureWaveTicks) % pressureWaveIntervalTicks !== 0) return false;
   const idleUnits = units.filter((unit) => unit.order.kind === "idle" && !unit.movement);
   if (idleUnits.length < 3) return false;
-  const waveIndex = Math.floor((world.tick - AI_FIRST_PRESSURE_WAVE_TICK) / AI_PRESSURE_WAVE_INTERVAL_TICKS);
+  const waveIndex = Math.floor((world.tick - firstPressureWaveTicks) / pressureWaveIntervalTicks);
   const target = pressureWaveTarget(world, playerId);
   const waveSize = Math.min(idleUnits.length, 3 + Math.min(4, waveIndex));
   for (const unit of idleUnits.slice(0, waveSize)) {
@@ -2054,31 +2485,71 @@ function maybeLaunchPressureWave(world: WorldState, playerId: PlayerId, player: 
 }
 
 function pressureWaveTarget(world: WorldState, attackerId: PlayerId) {
-  const defenderId: PlayerId = attackerId === 1 ? 2 : 1;
-  const target =
-    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "rectifier" && entity.completed) ??
-    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "silt_harvester" && entity.completed) ??
-    sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "core_hub" && entity.completed);
-  return target ? { x: target.x, z: target.z } : world.map.starts[defenderId];
+  const defenders = world.activePlayerIds.filter((playerId) => !areAllied(world, attackerId, playerId) && !world.players[playerId].defeated);
+  const target = defenders
+    .map((defenderId) =>
+      sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "rectifier" && entity.completed) ??
+      sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "silt_harvester" && entity.completed) ??
+      sortedEntities(world).find((entity) => entity.playerId === defenderId && entity.defId === "core_hub" && entity.completed),
+    )
+    .find((entity): entity is Entity => Boolean(entity));
+  const fallback = defenders[0];
+  return target ? { x: target.x, z: target.z } : fallback ? world.map.starts[fallback] : world.map.starts[attackerId];
 }
 
 function aiPlaceReadyBuildings(world: WorldState, playerId: PlayerId, core: Entity) {
-  const placements: Partial<Record<DefinitionId, Vec2>> = {
-    power_array: { x: core.x - 7, z: core.z + 5 },
-    barracks_pod: { x: core.x - 5, z: core.z - 7 },
-    assembly_dock: { x: core.x - 9, z: core.z - 3 },
-    watch_spire: { x: core.x - 11, z: core.z + 4 },
-    tech_foundry: { x: core.x - 12, z: core.z - 8 },
-    rectifier: { x: core.x - 6, z: core.z },
-    relay_pylon: { x: core.x - 9, z: core.z + 9 },
-    cutoff_tower: { x: core.x - 12, z: core.z + 2 },
-  };
   const player = world.players[playerId];
   for (const [id, count] of Object.entries(player.pendingPlacements).sort(([a], [b]) => a.localeCompare(b))) {
     if (!count || count <= 0) continue;
-    const point = placements[id as DefinitionId];
+    const point = aiBuildingPlacement(world, playerId, core, id as DefinitionId);
     if (point) placeBuilding(world, playerId, id as DefinitionId, point);
   }
+}
+
+function aiBuildingPlacement(world: WorldState, playerId: PlayerId, core: Entity, buildingId: DefinitionId, distanceOverride?: number): Vec2 | undefined {
+  const towardCenterX = Math.sign(MAP_SIZE / 2 - core.x) || 1;
+  const towardCenterZ = Math.sign(MAP_SIZE / 2 - core.z) || 1;
+  const layouts: Partial<Record<DefinitionId, Vec2>> = {
+    power_array: { x: 7, z: 5 },
+    barracks_pod: { x: 5, z: 7 },
+    assembly_dock: { x: 9, z: 3 },
+    watch_spire: { x: 11, z: 4 },
+    tech_foundry: { x: 12, z: 8 },
+    rectifier: { x: 6, z: 0 },
+    relay_pylon: { x: 9, z: 9 },
+    cutoff_tower: { x: 12, z: 2 },
+    flak_tower: { x: 13, z: -2 },
+    missile_tower: { x: 15, z: 6 },
+  };
+  const offset = layouts[buildingId];
+  if (!offset) return undefined;
+  const preferred = {
+    x: core.x + towardCenterX * (distanceOverride ?? offset.x),
+    z: core.z + towardCenterZ * offset.z,
+  };
+
+  const footprint = definitions[buildingId].footprint;
+  if (canPlace(world, preferred, footprint, playerId)) {
+    return preferred;
+  }
+
+  return findNearbyBuildPoint(world, playerId, preferred, footprint);
+}
+
+function findNearbyBuildPoint(world: WorldState, playerId: PlayerId, anchor: Vec2, footprint: number): Vec2 | undefined {
+  const center = { x: Math.round(anchor.x), z: Math.round(anchor.z) };
+  for (let radius = 1; radius <= 14; radius += 1) {
+    for (let dz = -radius; dz <= radius; dz += 1) {
+      for (let dx = -radius; dx <= radius; dx += 1) {
+        if (Math.abs(dx) !== radius && Math.abs(dz) !== radius) continue;
+        const candidate = { x: center.x + dx, z: center.z + dz };
+        if (canPlace(world, candidate, footprint, playerId)) {
+          return candidate;
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function hasOrPlansBuilding(world: WorldState, playerId: PlayerId, defId: DefinitionId) {
@@ -2101,30 +2572,20 @@ function aiPlanBuilding(world: WorldState, playerId: PlayerId, buildingId: Defin
 }
 
 function checkObjectives(world: WorldState) {
-  const hub1 = [...world.entities.values()].some((entity) => entity.playerId === 1 && entity.defId === "core_hub");
-  const hub2 = [...world.entities.values()].some((entity) => entity.playerId === 2 && entity.defId === "core_hub");
-  if ((!hub1 || world.players[1].defeated) && (!hub2 || world.players[2].defeated)) world.result = "draw";
-  else if (!hub1 || world.players[1].defeated) world.result = "player2";
-  else if (!hub2 || world.players[2].defeated) world.result = "player1";
+  const aliveTeams = new Set(
+    world.activePlayerIds
+      .filter((playerId) => !world.players[playerId].defeated)
+      .filter((playerId) => [...world.entities.values()].some((entity) => entity.playerId === playerId && entity.defId === "core_hub"))
+      .map((playerId) => world.players[playerId].teamId),
+  );
+  if (aliveTeams.size === 0) world.result = "draw";
+  else if (aliveTeams.size === 1) world.result = aliveTeams.has(world.players[1].teamId) ? "player1" : "player2";
 }
 
 function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot {
-  const visibleCells = new Uint8Array(MAP_SIZE * MAP_SIZE);
-  const own = [...world.entities.values()].filter((entity) => entity.playerId === playerId && entity.completed);
-  for (const entity of own) {
-    const def = entity.defId === "silt_vein" ? undefined : definitions[entity.defId];
-    const vision = def?.vision ?? 0;
-    const centerX = cellCoord(entity.x);
-    const centerZ = cellCoord(entity.z);
-    for (let z = centerZ - vision; z <= centerZ + vision; z += 1) {
-      for (let x = centerX - vision; x <= centerX + vision; x += 1) {
-        if (x < 0 || z < 0 || x >= MAP_SIZE || z >= MAP_SIZE) continue;
-        if (Math.hypot(centerX - x, centerZ - z) <= vision) {
-          visibleCells[cellIndex(world.map, x, z)] = 1;
-          world.explored[playerId][cellIndex(world.map, x, z)] = 1;
-        }
-      }
-    }
+  const visibleCells = visibleCellsForPlayer(world, playerId);
+  for (let index = 0; index < visibleCells.length; index += 1) {
+    if (visibleCells[index]) world.explored[playerId][index] = 1;
   }
   const entities = [...world.entities.values()]
     .filter((entity) => entity.playerId === playerId || entity.kind === "resource" || visibleCells[cellIndex(world.map, cellCoord(entity.x), cellCoord(entity.z))])
@@ -2133,6 +2594,21 @@ function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot
   return {
     tick: world.tick,
     playerId,
+    mapId: world.map.id,
+    matchMode: world.matchMode,
+    aiDifficulty: world.aiDifficulty,
+    teamId: player.teamId,
+    factionId: player.factionId,
+    players: world.activePlayerIds.map((id) => ({
+      id,
+      active: world.players[id].active,
+      isAi: world.players[id].isAi,
+      teamId: world.players[id].teamId,
+      colorId: world.players[id].colorId,
+      label: world.players[id].label,
+      factionId: world.players[id].factionId,
+      defeated: world.players[id].defeated,
+    })),
     resources: player.resources,
     powerSupply: player.powerSupply,
     powerDemand: player.powerDemand,
@@ -2149,15 +2625,59 @@ function makeSnapshot(world: WorldState, playerId: PlayerId): PlayerViewSnapshot
   };
 }
 
+function visibleCellsForPlayer(world: WorldState, playerId: PlayerId) {
+  let cache = visibleCellsByWorld.get(world);
+  if (!cache) {
+    cache = new Map();
+    visibleCellsByWorld.set(world, cache);
+  }
+  const cached = cache.get(playerId);
+  const signalOverwatch = Boolean(world.players[playerId].upgrades.signal_overwatch);
+  if (cached?.tick === world.tick && cached.signalOverwatch === signalOverwatch) return cached.cells;
+
+  const visibleCells = new Uint8Array(MAP_SIZE * MAP_SIZE);
+  const offsetsByRadius = new Map<number, Array<[number, number]>>();
+  const own = [...world.entities.values()].filter((entity) => entity.playerId === playerId && entity.completed);
+  for (const entity of own) {
+    const vision = entityVision(world, entity, playerId);
+    const centerX = cellCoord(entity.x);
+    const centerZ = cellCoord(entity.z);
+    let offsets = offsetsByRadius.get(vision) ?? visionOffsetsByRadius.get(vision);
+    if (!offsets) {
+      offsets = [];
+      for (let z = -vision; z <= vision; z += 1) {
+        for (let x = -vision; x <= vision; x += 1) {
+          if (x * x + z * z <= vision * vision) offsets.push([x, z]);
+        }
+      }
+      visionOffsetsByRadius.set(vision, offsets);
+    }
+    offsetsByRadius.set(vision, offsets);
+    for (const [offsetX, offsetZ] of offsets) {
+      const x = centerX + offsetX;
+      const z = centerZ + offsetZ;
+      if (x < 0 || z < 0 || x >= MAP_SIZE || z >= MAP_SIZE) continue;
+      visibleCells[cellIndex(world.map, x, z)] = 1;
+    }
+  }
+  cache.set(playerId, { tick: world.tick, signalOverwatch, cells: visibleCells });
+  return visibleCells;
+}
+
+function entityVision(world: WorldState, entity: Entity, playerId: PlayerId) {
+  const baseVision = entity.defId === "silt_vein" ? 0 : definitions[entity.defId].vision;
+  return entity.defId === "watch_spire" && world.players[playerId].upgrades.signal_overwatch ? Math.ceil(baseVision * 1.25) : baseVision;
+}
+
 function sortedEntities(world: WorldState) {
   return [...world.entities.values()].sort((a, b) => a.id - b.id);
 }
 
-function nearestEnemy(world: WorldState, entity: Entity, maxRange: number) {
+function nearestEnemy(world: WorldState, entity: Entity, maxRange: number, weapon?: (typeof weapons)[string]) {
   let best: Entity | undefined;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of sortedEntities(world)) {
-    if (candidate.playerId === 0 || candidate.playerId === entity.playerId || !candidate.completed) continue;
+    if (candidate.playerId === 0 || candidate.playerId === entity.playerId || !candidate.completed || (weapon && !weaponCanTarget(weapon, candidate))) continue;
     const d = distance(entity, candidate);
     if (d <= maxRange && d < bestDistance) {
       best = candidate;
@@ -2165,6 +2685,30 @@ function nearestEnemy(world: WorldState, entity: Entity, maxRange: number) {
     }
   }
   return best;
+}
+
+function weaponCanTarget(weapon: (typeof weapons)[string], target: Entity) {
+  const targetDomain = target.defId === "silt_vein" ? "ground" : definitions[target.defId].domain ?? "ground";
+  if (!(weapon.targetDomains ?? ["ground"]).includes(targetDomain)) return false;
+  if (!weapon.targetArmor) return true;
+  const targetArmor = target.defId === "silt_vein" ? undefined : definitions[target.defId].armor;
+  return targetArmor ? weapon.targetArmor.includes(targetArmor) : false;
+}
+
+function definitionMovementDomain(defId: DefinitionId): CombatDomain {
+  return definitions[defId].domain ?? "ground";
+}
+
+function movementDomain(entity: Entity): CombatDomain {
+  return entity.defId === "silt_vein" ? "ground" : definitionMovementDomain(entity.defId);
+}
+
+function isPassableForEntity(world: WorldState, entity: Entity, x: number, z: number) {
+  return isPassable(world.map, x, z, movementDomain(entity));
+}
+
+function isAirUnit(entity: Entity) {
+  return entity.kind === "unit" && movementDomain(entity) === "air";
 }
 
 function nearestResource(world: WorldState, point: Vec2) {
@@ -2363,7 +2907,7 @@ export function qaSpawnCompletedUnit(world: WorldState, playerId: PlayerId, unit
   }
   const x = Math.round(at.x);
   const z = Math.round(at.z);
-  if (!isPassable(world.map, x, z)) {
+  if (!isPassable(world.map, x, z, definitionMovementDomain(unitId) === "air" ? "air" : definitionMovementDomain(unitId))) {
     throw new Error(`QA spawn point is not passable: ${unitId} at ${x},${z}`);
   }
 

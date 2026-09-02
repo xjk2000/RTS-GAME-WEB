@@ -8,8 +8,17 @@ export function hashWorld(world: WorldState) {
   };
   const mixFixed = (value: number) => mix(Math.round(value * 1000));
   mix(world.tick);
+  mix(hashString(world.map.id));
+  mix(world.map.size);
+  mix(hashString(world.matchMode));
+  mix(hashString(world.aiDifficulty));
   mix(world.result === "running" ? 0 : world.result === "draw" ? 3 : world.result === "player1" ? 1 : 2);
-  for (const player of [world.players[1], world.players[2]]) {
+  for (const playerId of world.activePlayerIds) {
+    const player = world.players[playerId];
+    mix(playerId);
+    mix(player.teamId);
+    mix(hashString(player.colorId));
+    mix(hashString(player.factionId ?? ""));
     mix(player.resources);
     mix(player.powerSupply);
     mix(player.powerDemand);

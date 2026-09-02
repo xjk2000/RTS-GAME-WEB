@@ -1,8 +1,8 @@
 import { definitions } from "../simulation/content";
-import type { DefinitionId, Entity, EntityId, PlayerViewSnapshot } from "../simulation/types";
+import type { DefinitionId, Entity, EntityId, PlayerViewSnapshot, UpgradeId } from "../simulation/types";
 import type { BuildingCatalogId } from "./buildingCatalog";
 
-export type GuidanceUpgradeId = "reinforced_permit";
+export type GuidanceUpgradeId = UpgradeId;
 
 export type GuidanceStepId =
   | "secure_core"
@@ -66,10 +66,14 @@ export function deriveMatchGuidance(snapshot: PlayerViewSnapshot): MatchGuidance
   const ownCompleted = own.filter((entity) => entity.completed);
   const has = (id: DefinitionId) => ownCompleted.some((entity) => entity.defId === id);
   const count = (id: DefinitionId) => ownCompleted.filter((entity) => entity.defId === id).length;
-  const queued = (id: DefinitionId | "reinforced_permit") =>
-    own.some((entity) => entity.queue.some((item) => item.id === id)) ||
-    snapshot.buildingQueue?.some((item) => item.id === id) ||
-    (id !== "reinforced_permit" && (snapshot.pendingPlacements?.[id] ?? 0) > 0);
+  const queued = (id: DefinitionId | UpgradeId) => {
+    const isBuilding = id in definitions && definitions[id as DefinitionId].kind === "building";
+    return (
+      own.some((entity) => entity.queue.some((item) => item.id === id)) ||
+      snapshot.buildingQueue?.some((item) => item.id === id) ||
+      (isBuilding && (snapshot.pendingPlacements?.[id as DefinitionId] ?? 0) > 0)
+    );
+  };
   const militaryCount = ownCompleted.filter(isCombatUnit).length;
   const enemyCore = enemy.find((entity) => entity.defId === "core_hub");
   const enemyCoreHpRatio = enemyCore && enemyCore.defId !== "silt_vein" ? enemyCore.hp / definitions.core_hub.hp : 0;

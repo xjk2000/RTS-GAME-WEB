@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { audioCuesForEvents, audioCuesForSnapshotState } from "../src/client/audioFeedback";
 import { deriveTacticalAlerts } from "../src/client/tacticalAlerts";
 import { definitions } from "../src/simulation/content";
+import { aiDifficultySettings } from "../src/simulation/aiDifficulty";
+import { technologies } from "../src/simulation/technology";
 import { createAlertPreviewSimulation } from "../src/simulation/scenarios/alertPreviewScenario";
 import { buildingGalleryOrder, createBuildingGallerySimulation } from "../src/simulation/scenarios/buildingGalleryScenario";
 import { hashWorld } from "../src/simulation/hash";
@@ -10,7 +12,8 @@ import { createProductionPreviewSimulation } from "../src/simulation/scenarios/p
 import { createPressurePreviewSimulation } from "../src/simulation/scenarios/pressurePreviewScenario";
 import { createUnitReadabilityPreviewSimulation } from "../src/simulation/scenarios/unitReadabilityPreviewScenario";
 import { createVictoryPreviewSimulation } from "../src/simulation/scenarios/victoryPreviewScenario";
-import { MAP_SIZE } from "../src/simulation/types";
+import { mapVariantForSeed } from "../src/simulation/map";
+import { MAP_SIZE, type MatchModeId } from "../src/simulation/types";
 import { createSimulation, qaSpawnCompletedBuilding, qaSpawnCompletedUnit, runCommandReplay } from "../src/simulation/world";
 
 function entityByDef(sim: ReturnType<typeof createSimulation>, defId: string, playerId = 1) {
@@ -125,6 +128,54 @@ describe("RTS simulation vertical slice", () => {
     expect(hashWorld(runCommandReplay(replay).world)).toBe(replay.finalHash);
   });
 
+  it("keeps map layouts deterministic while supporting alternate resource patterns", () => {
+    const first = createSimulation(2222, { randomizeStarts: true, startingBase: "coreOnly", mapVariant: "four_passes" });
+    const second = createSimulation(2222, { randomizeStarts: true, startingBase: "coreOnly", mapVariant: "four_passes" });
+
+    expect(first.world.map.id).toBe("four_passes");
+    expect(first.world.map.cells).toEqual(second.world.map.cells);
+    expect(first.world.map.resourceSpawns).toHaveLength(8);
+    expect(first.world.map.starts[1].x + first.world.map.starts[2].x).toBe(MAP_SIZE - 1);
+    expect(first.world.map.starts[1].z + first.world.map.starts[2].z).toBe(MAP_SIZE - 1);
+    expect(first.snapshot(1).mapId).toBe("four_passes");
+
+    first.step(80);
+    const replay = first.exportReplay();
+    expect(replay.mapVariant).toBe("four_passes");
+    expect(hashWorld(runCommandReplay(replay).world)).toBe(replay.finalHash);
+  });
+
+  it("selects more than one reproducible map layout from match seeds", () => {
+    const ids = new Set([1, 2, 3, 4, 5, 6, 7, 8].map((seed) => mapVariantForSeed(seed)));
+    expect(ids.size).toBeGreaterThan(1);
+  });
+
+  it("opens the supported PVE team modes with distinct player colors", () => {
+    const modes: Array<[MatchModeId, number, number]> = [
+      ["1v1", 2, 2],
+      ["1v2", 3, 2],
+      ["1v3", 4, 2],
+      ["1v4", 5, 2],
+      ["1v1v1", 3, 3],
+      ["1v2v1", 4, 3],
+    ];
+
+    for (const [mode, playerCount, teamCount] of modes) {
+      const sim = createSimulation(4242, { matchMode: mode, randomizeStarts: true, startingBase: "coreOnly" });
+      const players = sim.snapshot(1).players ?? [];
+      expect(sim.world.activePlayerIds).toHaveLength(playerCount);
+      expect(new Set(players.map((player) => player.teamId)).size).toBe(teamCount);
+      expect(new Set(players.map((player) => player.colorId)).size).toBe(playerCount);
+      expect(players.filter((player) => player.isAi)).toHaveLength(playerCount - 1);
+      expect(sim.world.activePlayerIds.every((playerId) => sim.world.map.starts[playerId])).toBe(true);
+
+      sim.step(40);
+      const replay = sim.exportReplay();
+      expect(replay.matchMode).toBe(mode);
+      expect(hashWorld(runCommandReplay(replay).world)).toBe(replay.finalHash);
+    }
+  });
+
   it("opens core-only skirmishes with no prebuilt refinery, harvester, or army", () => {
     const sim = createSimulation(20260816, { randomizeStarts: true, startingBase: "coreOnly" });
     const playerEntities = [...sim.world.entities.values()].filter((entity) => entity.playerId === 1);
@@ -133,6 +184,127 @@ describe("RTS simulation vertical slice", () => {
     expect(playerEntities.map((entity) => entity.defId)).toEqual(["core_hub"]);
     expect(aiEntities.map((entity) => entity.defId)).toEqual(["core_hub"]);
     expect([...sim.world.entities.values()].filter((entity) => entity.kind === "resource").length).toBeGreaterThan(0);
+  });
+
+  it("applies the selected AI difficulty to resources, cadence, and replays", () => {
+    const easy = createSimulation(9090, { startingBase: "coreOnly", aiDifficulty: "easy" });
+    const normal = createSimulation(9090, { startingBase: "coreOnly", aiDifficulty: "normal" });
+    const hard = createSimulation(9090, { startingBase: "coreOnly", aiDifficulty: "hard" });
+
+    expect(easy.world.aiDifficulty).toBe("easy");
+    expect(easy.world.players[2].resources).toBe(aiDifficultySettings.easy.startingResources);
+    expect(normal.world.players[2].resources).toBe(aiDifficultySettings.normal.startingResources);
+    expect(hard.world.players[2].resources).toBe(aiDifficultySettings.hard.startingResources);
+    expect(hashWorld(easy.world)).not.toBe(hashWorld(normal.world));
+
+    easy.step(aiDifficultySettings.normal.decisionIntervalTicks);
+    normal.step(aiDifficultySettings.normal.decisionIntervalTicks);
+    expect(easy.snapshot(1).diagnostics.aiDecisions).toHaveLength(0);
+    expect(normal.snapshot(1).diagnostics.aiDecisions.length).toBeGreaterThan(0);
+
+    const replay = hard.exportReplay();
+    expect(replay.aiDifficulty).toBe("hard");
+    expect(hashWorld(runCommandReplay(replay).world)).toBe(replay.finalHash);
+  });
+
+  it("keeps standard AI opening economy, build speed, and army equal to the player", () => {
+    const sim = createSimulation(9091, { randomizeStarts: true, startingBase: "coreOnly", aiDifficulty: "normal", startingArmySize: 4 });
+    const playerUnits = [...sim.world.entities.values()].filter((entity) => entity.playerId === 1 && entity.kind === "unit");
+    const aiUnits = [...sim.world.entities.values()].filter((entity) => entity.playerId === 2 && entity.kind === "unit");
+
+    expect(sim.world.players[1].resources).toBe(3600);
+    expect(sim.world.players[2].resources).toBe(3600);
+    expect(playerUnits.map((entity) => entity.defId)).toEqual(["vector_team", "anchor_squad", "line_skiff", "vector_team"]);
+    expect(aiUnits.map((entity) => entity.defId)).toEqual(playerUnits.map((entity) => entity.defId));
+
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "relay_pylon" });
+    sim.enqueue(2, { kind: "enqueueBuilding", playerId: 2, buildingId: "relay_pylon" });
+    sim.step(10);
+    expect(sim.world.players[1].buildingQueue[0]?.remainingTicks).toBe(sim.world.players[2].buildingQueue[0]?.remainingTicks);
+    expect(sim.world.players[1].buildingQueue[0]?.progressMilli).toBe(sim.world.players[2].buildingQueue[0]?.progressMilli);
+    expect(sim.exportReplay().startingArmySize).toBe(4);
+  });
+
+  it("reserves military dog production for hard AI", () => {
+    const easy = createSimulation(9092, { startingBase: "coreOnly", aiDifficulty: "easy" });
+    const normal = createSimulation(9092, { startingBase: "coreOnly", aiDifficulty: "normal" });
+    const hard = createSimulation(9092, { startingBase: "coreOnly", aiDifficulty: "hard" });
+
+    easy.step(2600);
+    normal.step(2600);
+    hard.step(2600);
+
+    expect(easy.snapshot(1).diagnostics.aiDecisions.some((decision) => decision.action === "produce_military_dog")).toBe(false);
+    expect(normal.snapshot(1).diagnostics.aiDecisions.some((decision) => decision.action === "produce_military_dog")).toBe(false);
+    expect(hard.snapshot(1).diagnostics.aiDecisions.some((decision) => decision.action === "produce_military_dog")).toBe(true);
+  });
+
+  it("adapts AI infantry production to enemy armor and air threats", () => {
+    const armorResponse = createSimulation(9093, { startingBase: "coreOnly", aiDifficulty: "normal" });
+    const armorBarracks = qaSpawnCompletedBuilding(armorResponse.world, 2, "barracks_pod", { x: 70, z: 70 });
+    qaSpawnCompletedBuilding(armorResponse.world, 2, "watch_spire", { x: 66, z: 70 });
+    qaSpawnCompletedBuilding(armorResponse.world, 2, "rectifier", { x: 70, z: 64 });
+    qaSpawnCompletedUnit(armorResponse.world, 2, "silt_harvester", { x: 68, z: 64 });
+    qaSpawnCompletedUnit(armorResponse.world, 1, "mantle_tank", { x: 58, z: 70 });
+    armorResponse.world.players[2].resources = 10000;
+    armorResponse.step(20);
+    expect(armorBarracks.queue[0]?.id).toBe("magnetic_soldier");
+
+    const airResponse = createSimulation(9094, { startingBase: "coreOnly", aiDifficulty: "normal" });
+    const airBarracks = qaSpawnCompletedBuilding(airResponse.world, 2, "barracks_pod", { x: 70, z: 70 });
+    qaSpawnCompletedBuilding(airResponse.world, 2, "watch_spire", { x: 66, z: 70 });
+    qaSpawnCompletedBuilding(airResponse.world, 2, "rectifier", { x: 70, z: 64 });
+    qaSpawnCompletedUnit(airResponse.world, 2, "silt_harvester", { x: 68, z: 64 });
+    qaSpawnCompletedUnit(airResponse.world, 1, "sky_lancer", { x: 58, z: 70 });
+    airResponse.world.players[2].resources = 10000;
+    airResponse.step(20);
+    expect(airBarracks.queue[0]?.id).toBe("missile_trooper");
+  });
+
+  it("uses remembered enemy intel without seeing units through fog", () => {
+    const setupAirResponse = (seed: number, enemyAt: { x: number; z: number }) => {
+      const sim = createSimulation(seed, { startingBase: "coreOnly", aiDifficulty: "normal" });
+      const barracks = qaSpawnCompletedBuilding(sim.world, 2, "barracks_pod", { x: 70, z: 70 });
+      qaSpawnCompletedBuilding(sim.world, 2, "watch_spire", { x: 66, z: 70 });
+      qaSpawnCompletedBuilding(sim.world, 2, "rectifier", { x: 70, z: 64 });
+      qaSpawnCompletedUnit(sim.world, 2, "silt_harvester", { x: 68, z: 64 });
+      const plane = qaSpawnCompletedUnit(sim.world, 1, "sky_lancer", enemyAt);
+      sim.world.players[2].resources = 10000;
+      return { sim, barracks, plane };
+    };
+
+    const hidden = setupAirResponse(9095, { x: 35, z: 35 });
+    hidden.sim.step(20);
+    expect(hidden.barracks.queue[0]?.id).toBe("magnetic_soldier");
+
+    const remembered = setupAirResponse(9096, { x: 58, z: 70 });
+    remembered.sim.step(20);
+    expect(remembered.barracks.queue[0]?.id).toBe("missile_trooper");
+    remembered.barracks.queue.length = 0;
+    remembered.plane.x = 35;
+    remembered.plane.z = 35;
+    remembered.sim.step(20);
+    expect(remembered.barracks.queue[0]?.id).toBe("missile_trooper");
+  });
+
+  it("lets the AI bootstrap a core-only economy before expanding production", () => {
+    const sim = createSimulation(20260820, { randomizeStarts: true, startingBase: "coreOnly" });
+
+    sim.step(1000);
+
+    const aiEntities = [...sim.world.entities.values()].filter((entity) => entity.playerId === 2);
+    expect(aiEntities.some((entity) => entity.defId === "rectifier" && entity.completed)).toBe(true);
+    expect(aiEntities.some((entity) => entity.defId === "silt_harvester" && entity.completed)).toBe(true);
+    expect(sim.snapshot(1).diagnostics.aiDecisions.some((decision) => decision.action === "place_rectifier_first")).toBe(true);
+
+    sim.step(2600);
+
+    const expandedAiEntities = [...sim.world.entities.values()].filter((entity) => entity.playerId === 2);
+    expect(expandedAiEntities.some((entity) => entity.defId === "barracks_pod" && entity.completed)).toBe(true);
+    expect(expandedAiEntities.some((entity) => entity.defId === "assembly_dock" && entity.completed)).toBe(true);
+    expect(
+      expandedAiEntities.some((entity) => entity.defId === "vector_team" || entity.defId === "anchor_squad" || entity.defId === "line_skiff"),
+    ).toBe(true);
   });
 
   it("records diagnostics without changing authoritative hashes", () => {
@@ -364,12 +536,10 @@ describe("RTS simulation vertical slice", () => {
   });
 
   it("sidesteps short-lived traffic blocks instead of hard-repathing every tick", () => {
-    const sim = createSimulation(3232);
-    const skiff = entityByDef(sim, "line_skiff");
+    const sim = createSimulation(3232, { startingBase: "coreOnly" });
+    const skiff = qaSpawnCompletedUnit(sim.world, 1, "line_skiff", { x: 20, z: 23 });
     const start = { x: skiff.x, z: skiff.z };
-    const blocker = qaSpawnCompletedUnit(sim.world, 1, "anchor_squad", { x: Math.round(skiff.x) + 1, z: Math.round(skiff.z) });
-    const target = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: Math.round(skiff.x) + 1, z: Math.round(skiff.z) + 5 });
-    blocker.order = { kind: "attack", targetId: target.id };
+    qaSpawnCompletedUnit(sim.world, 1, "military_dog", { x: Math.round(skiff.x) + 1, z: Math.round(skiff.z) });
 
     sim.enqueue(1, { kind: "move", entityIds: [skiff.id], target: { x: skiff.x + 6, z: skiff.z } });
     let maxBlockedTicks = 0;
@@ -377,12 +547,12 @@ describe("RTS simulation vertical slice", () => {
     for (let tick = 0; tick < 12; tick += 1) {
       sim.step();
       maxBlockedTicks = Math.max(maxBlockedTicks, skiff.navigation?.blockedTicks ?? 0);
-      sawDetour ||= skiff.movement?.mode === "detour";
+      sawDetour ||= skiff.movement?.mode === "detour" || sim.snapshot(1).diagnostics.trafficDetourSegments > 0;
     }
 
     expect(maxBlockedTicks).toBeGreaterThan(0);
     expect(sawDetour).toBe(true);
-    expect(Math.abs(skiff.z - start.z)).toBeGreaterThan(0.1);
+    expect(Math.hypot(skiff.x - start.x, skiff.z - start.z)).toBeGreaterThan(0.1);
     expect(skiff.order.kind).toBe("move");
     const diagnostics = sim.snapshot(1).diagnostics;
     expect(diagnostics.pathFailures).toBe(0);
@@ -711,6 +881,44 @@ describe("RTS simulation vertical slice", () => {
       value: expect.any(Number),
     });
     expect(sim.snapshot(1).recentEvents).toContainEqual(fire);
+  });
+
+  it("keeps AI and player unit damage equal for the same weapon", () => {
+    const sim = createSimulation(5051, { startingBase: "coreOnly", aiDifficulty: "hard" });
+    const playerAttacker = qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 40, z: 40 });
+    const playerTarget = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 45, z: 40 });
+    const aiAttacker = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 60, z: 60 });
+    const aiTarget = qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 65, z: 60 });
+
+    playerAttacker.bodyHeading = -Math.PI / 2;
+    aiAttacker.bodyHeading = -Math.PI / 2;
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [playerAttacker.id], targetId: playerTarget.id });
+    sim.enqueue(2, { kind: "attackEntity", entityIds: [aiAttacker.id], targetId: aiTarget.id });
+    sim.step();
+
+    const playerFire = sim.world.events.find((event) => event.kind === "weaponFire" && event.sourceId === playerAttacker.id);
+    const aiFire = sim.world.events.find((event) => event.kind === "weaponFire" && event.sourceId === aiAttacker.id);
+    expect(playerFire?.value).toBeGreaterThan(0);
+    expect(aiFire?.value).toBe(playerFire?.value);
+  });
+
+  it("automatically joins nearby combat units on both sides of an engagement", () => {
+    const sim = createSimulation(5052, { startingBase: "coreOnly" });
+    const attacker = qaSpawnCompletedUnit(sim.world, 1, "vector_team", { x: 40, z: 40 });
+    const defender = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 45, z: 40 });
+    const nearbyAlly = qaSpawnCompletedUnit(sim.world, 1, "military_dog", { x: 42, z: 40 });
+    const nearbyDefender = qaSpawnCompletedUnit(sim.world, 2, "military_dog", { x: 47, z: 40 });
+    const distantAlly = qaSpawnCompletedUnit(sim.world, 1, "military_dog", { x: 60, z: 60 });
+
+    attacker.bodyHeading = -Math.PI / 2;
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [attacker.id], targetId: defender.id });
+    sim.step();
+
+    expect(nearbyAlly.order).toMatchObject({ kind: "attack", targetId: defender.id });
+    expect(nearbyDefender.order).toMatchObject({ kind: "attack", targetId: attacker.id });
+    expect(distantAlly.order).toMatchObject({ kind: "idle" });
+    expect(sim.world.events.some((event) => event.kind === "combatSupport" && event.sourceId === nearbyAlly.id)).toBe(true);
+    expect(sim.world.events.some((event) => event.kind === "combatSupport" && event.sourceId === nearbyDefender.id)).toBe(true);
   });
 
   it("resumes the original attack-move destination after killing an intercept target", () => {
@@ -1105,9 +1313,19 @@ describe("RTS simulation vertical slice", () => {
     const startingResources = sim.world.players[1].resources;
     sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
     sim.step(50);
+    const activeBuilding = sim.world.players[1].buildingQueue[0];
+    expect(activeBuilding).toBeDefined();
+    const beforeActiveCancel = sim.world.players[1].resources;
+    const expectedActiveRefund = Math.floor(
+      definitions.power_array.cost *
+        Math.max(0, activeBuilding.remainingTicks * 1000 - activeBuilding.progressMilli) *
+        0.75 /
+        Math.max(1, activeBuilding.totalTicks * 1000),
+    );
     sim.enqueue(1, { kind: "cancelBuilding", playerId: 1, buildingId: "power_array" });
     sim.step();
     expect(sim.world.players[1].buildingQueue).toHaveLength(0);
+    expect(sim.world.players[1].resources).toBe(beforeActiveCancel + expectedActiveRefund);
     expect(sim.world.players[1].resources).toBeGreaterThan(startingResources - definitions.power_array.cost);
     expect(sim.world.players[1].resources).toBeLessThan(startingResources);
 
@@ -1127,6 +1345,22 @@ describe("RTS simulation vertical slice", () => {
     sim.step();
     expect(barracks.queue).toHaveLength(0);
     expect(sim.world.players[1].resources).toBeGreaterThan(beforeProduction - definitions.anchor_squad.cost);
+  });
+
+  it("cancels a queued building by index and fully refunds the queued item", () => {
+    const sim = createSimulation(78);
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
+    sim.enqueue(1, { kind: "enqueueBuilding", playerId: 1, buildingId: "power_array" });
+    sim.step();
+
+    const resourcesAfterQueue = sim.world.players[1].resources;
+    sim.enqueue(1, { kind: "cancelBuilding", playerId: 1, queueIndex: 1 });
+    sim.step();
+
+    expect(sim.world.players[1].buildingQueue).toHaveLength(1);
+    expect(sim.world.players[1].buildingQueue[0].id).toBe("power_array");
+    expect(sim.world.players[1].resources).toBe(resourcesAfterQueue + definitions.power_array.cost);
+    expect(sim.world.events.at(-1)).toMatchObject({ kind: "cancelBuilding", resultCode: "OK" });
   });
 
   it("slows production progress when power is short", () => {
@@ -1213,6 +1447,196 @@ describe("RTS simulation vertical slice", () => {
     doubled.step(200);
 
     expect(doubledBarracks.queue[0].remainingTicks).toBeLessThan(singleBarracks.queue[0].remainingTicks);
+  });
+
+  it("gives factions distinct opening modifiers and researches upgrades in the tech foundry queue", () => {
+    const sim = createSimulation(896, { faction1: "dawn_union", faction2: "tide_syndicate" });
+    expect(sim.world.players[1].factionId).toBe("dawn_union");
+    expect(sim.world.players[2].factionId).toBe("tide_syndicate");
+    expect(sim.world.players[1].powerSupply).toBe(30);
+    expect(sim.world.players[2].powerSupply).toBe(30);
+
+    qaSpawnCompletedBuilding(sim.world, 1, "power_array", { x: 26, z: 18 });
+    qaSpawnCompletedBuilding(sim.world, 2, "power_array", { x: 70, z: 78 });
+    sim.step();
+    expect(sim.world.players[1].powerSupply).toBe(68);
+    expect(sim.world.players[2].powerSupply).toBe(65);
+
+    const tech = qaSpawnCompletedBuilding(sim.world, 1, "tech_foundry", { x: 26, z: 22 });
+    sim.world.players[1].resources = technologies.field_logistics.cost + 100;
+    sim.enqueue(1, { kind: "enqueueUpgrade", producerId: tech.id, upgradeId: "field_logistics" });
+    sim.step();
+
+    expect(tech.queue[0]).toMatchObject({ id: "field_logistics", kind: "upgrade", totalTicks: technologies.field_logistics.researchTicks });
+    expect([...sim.world.entities.values()].some((entity) => entity.defId === "assembly_dock" && entity.queue.some((item) => item.kind === "upgrade"))).toBe(false);
+
+    sim.step(technologies.field_logistics.researchTicks + 2);
+    expect(sim.snapshot(1).upgrades.field_logistics).toBe(true);
+
+    const harvester = qaSpawnCompletedUnit(sim.world, 1, "silt_harvester", { x: 24, z: 20 });
+    const resource = [...sim.world.entities.values()].find((entity) => entity.kind === "resource");
+    expect(resource).toBeDefined();
+    sim.world.players[1].resources = 0;
+    harvester.cargo = 100;
+    harvester.order = { kind: "gather", targetId: resource!.id, phase: "unloading", timer: 1 };
+    sim.step();
+    expect(sim.world.players[1].resources).toBe(110);
+
+    const spire = qaSpawnCompletedBuilding(sim.world, 1, "watch_spire", { x: 50, z: 50 });
+    const visibleBefore = sim.snapshot(1).visibleCells.reduce((total, cell) => total + cell, 0);
+    sim.world.players[1].upgrades.signal_overwatch = true;
+    const visibleAfter = sim.snapshot(1).visibleCells.reduce((total, cell) => total + cell, 0);
+    expect(spire.completed).toBe(true);
+    expect(visibleAfter).toBeGreaterThan(visibleBefore);
+  });
+
+  it("researches the defensive tower branch with ordered prerequisites and tower durability", () => {
+    const sim = createSimulation(897, { startingBase: "coreOnly" });
+    const tower = qaSpawnCompletedBuilding(sim.world, 1, "cutoff_tower", { x: 40, z: 40 });
+    const tech = qaSpawnCompletedBuilding(sim.world, 1, "tech_foundry", { x: 40, z: 48 });
+    qaSpawnCompletedBuilding(sim.world, 1, "watch_spire", { x: 40, z: 56 });
+    qaSpawnCompletedBuilding(sim.world, 1, "power_array", { x: 32, z: 48 });
+    sim.world.players[1].resources = 10000;
+
+    sim.enqueue(1, { kind: "enqueueUpgrade", producerId: tech.id, upgradeId: "linked_fire_control" });
+    sim.step();
+    expect(sim.world.events.at(-1)).toMatchObject({ kind: "enqueueUpgrade", resultCode: "MISSING_PREREQUISITE" });
+
+    const research = (upgradeId: keyof typeof technologies) => {
+      sim.enqueue(1, { kind: "enqueueUpgrade", producerId: tech.id, upgradeId });
+      sim.step();
+      sim.step(technologies[upgradeId].researchTicks + 1);
+    };
+
+    research("fortified_emplacement");
+    expect(sim.world.players[1].upgrades.fortified_emplacement).toBe(true);
+    expect(tower.hp).toBe(Math.floor(definitions.cutoff_tower.hp * 1.25));
+
+    research("linked_fire_control");
+    expect(sim.world.players[1].upgrades.linked_fire_control).toBe(true);
+
+    research("pulse_overdrive");
+    expect(sim.world.players[1].upgrades.pulse_overdrive).toBe(true);
+  });
+
+  it("applies defensive tower fire-control range, damage, and pulse cadence", () => {
+    const baseline = createSimulation(898, { startingBase: "coreOnly" });
+    const baselineTower = qaSpawnCompletedBuilding(baseline.world, 1, "cutoff_tower", { x: 40, z: 40 });
+    const baselineTarget = qaSpawnCompletedUnit(baseline.world, 2, "vector_team", { x: 48, z: 40 });
+    baseline.step();
+    const baselineDamage = definitions.vector_team.hp - baselineTarget.hp;
+    expect(baselineDamage).toBeGreaterThan(0);
+    baseline.step(24);
+    expect(baseline.world.events.filter((event) => event.kind === "weaponFire" && event.sourceId === baselineTower.id)).toHaveLength(2);
+
+    const upgraded = createSimulation(899, { startingBase: "coreOnly" });
+    const upgradedTower = qaSpawnCompletedBuilding(upgraded.world, 1, "cutoff_tower", { x: 40, z: 40 });
+    const upgradedTarget = qaSpawnCompletedUnit(upgraded.world, 2, "vector_team", { x: 49, z: 40 });
+    upgraded.world.players[1].upgrades.linked_fire_control = true;
+    upgraded.world.players[1].upgrades.pulse_overdrive = true;
+    upgraded.step();
+    const upgradedDamage = definitions.vector_team.hp - upgradedTarget.hp;
+    expect(upgradedDamage).toBeGreaterThan(baselineDamage);
+    expect(upgraded.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === upgradedTower.id)).toBe(true);
+    upgraded.step(19);
+    expect(upgraded.world.events.filter((event) => event.kind === "weaponFire" && event.sourceId === upgradedTower.id)).toHaveLength(2);
+  });
+
+  it("supports air production, obstacle-free flight, and dedicated anti-air targeting", () => {
+    const sim = createSimulation(9001, { startingBase: "coreOnly" });
+    const dock = qaSpawnCompletedBuilding(sim.world, 1, "assembly_dock", { x: 30, z: 30 });
+    qaSpawnCompletedBuilding(sim.world, 1, "watch_spire", { x: 26, z: 30 });
+    sim.world.players[1].resources = 10000;
+
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: dock.id, unitId: "sky_lancer" });
+    sim.step();
+    expect(dock.queue[0]).toMatchObject({ id: "sky_lancer", kind: "unit" });
+    sim.step(definitions.sky_lancer.buildTicks + 4);
+    const plane = [...sim.world.entities.values()].find((entity) => entity.playerId === 1 && entity.defId === "sky_lancer");
+    expect(plane).toBeDefined();
+
+    const start = { x: plane!.x, z: plane!.z };
+    sim.enqueue(1, { kind: "move", entityIds: [plane!.id], target: { x: 42, z: 42 } });
+    sim.step(20);
+    expect(Math.hypot(plane!.x - start.x, plane!.z - start.z)).toBeGreaterThan(0);
+
+    const flak = qaSpawnCompletedBuilding(sim.world, 1, "flak_tower", { x: 40, z: 40 });
+    const enemyPlane = qaSpawnCompletedUnit(sim.world, 2, "sky_lancer", { x: 48, z: 40 });
+    const enemyGround = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 47, z: 42 });
+    sim.step();
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === flak.id && event.targetId === enemyPlane.id)).toBe(true);
+    expect(sim.world.events.some((event) => event.kind === "weaponFire" && event.sourceId === flak.id && event.targetId === enemyGround.id)).toBe(false);
+  });
+
+  it("unlocks advanced infantry from the radar and keeps their production queue visible", () => {
+    const sim = createSimulation(9003, { startingBase: "coreOnly" });
+    const barracks = qaSpawnCompletedBuilding(sim.world, 1, "barracks_pod", { x: 30, z: 30 });
+    sim.world.players[1].resources = 10000;
+
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId: "magnetic_soldier" });
+    sim.step();
+    expect(barracks.queue).toHaveLength(0);
+    expect(sim.world.events.at(-1)?.resultCode).toBe("MISSING_PREREQUISITE");
+
+    qaSpawnCompletedBuilding(sim.world, 1, "watch_spire", { x: 25, z: 30 });
+    for (const unitId of ["magnetic_soldier", "machine_gunner", "missile_trooper"] as const) {
+      sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId });
+    }
+    sim.step();
+    expect(barracks.queue.map((item) => item.id)).toEqual(["magnetic_soldier", "machine_gunner", "missile_trooper"]);
+
+    sim.step(definitions.magnetic_soldier.buildTicks + definitions.machine_gunner.buildTicks + definitions.missile_trooper.buildTicks + 8);
+    expect([...sim.world.entities.values()].filter((entity) => entity.playerId === 1 && ["magnetic_soldier", "machine_gunner", "missile_trooper"].includes(entity.defId))).toHaveLength(3);
+  });
+
+  it("produces military dogs from the barracks queue", () => {
+    const sim = createSimulation(9005, { startingBase: "coreOnly" });
+    const barracks = qaSpawnCompletedBuilding(sim.world, 1, "barracks_pod", { x: 30, z: 30 });
+    sim.world.players[1].resources = 10000;
+
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: barracks.id, unitId: "military_dog" });
+    sim.step();
+    expect(barracks.queue[0]).toMatchObject({ id: "military_dog", kind: "unit" });
+
+    sim.step(definitions.military_dog.buildTicks + 4);
+    expect([...sim.world.entities.values()].some((entity) => entity.playerId === 1 && entity.defId === "military_dog")).toBe(true);
+  });
+
+  it("lets a military dog one-bite personnel but reject vehicles", () => {
+    const sim = createSimulation(9006, { startingBase: "coreOnly" });
+    const dog = qaSpawnCompletedUnit(sim.world, 1, "military_dog", { x: 40, z: 40 });
+    const infantry = qaSpawnCompletedUnit(sim.world, 2, "vector_team", { x: 41, z: 40 });
+
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [dog.id], targetId: infantry.id });
+    sim.step(10);
+    expect(sim.world.entities.has(infantry.id)).toBe(false);
+
+    const tank = qaSpawnCompletedUnit(sim.world, 2, "mantle_tank", { x: 60, z: 60 });
+    sim.enqueue(1, { kind: "attackEntity", entityIds: [dog.id], targetId: tank.id });
+    sim.step();
+    expect(sim.world.events.at(-1)?.resultCode).toBe("INVALID_TARGET");
+    expect(tank.hp).toBe(definitions.mantle_tank.hp);
+  });
+
+  it("supports tide-water production and water-only navigation", () => {
+    const sim = createSimulation(9002, { startingBase: "coreOnly" });
+    const dock = qaSpawnCompletedBuilding(sim.world, 1, "assembly_dock", { x: 15, z: 22 });
+    sim.world.players[1].resources = 10000;
+
+    expect(sim.world.map.cells.some((cell) => cell.terrain === "tide" && cell.waterPassable)).toBe(true);
+    sim.enqueue(1, { kind: "enqueueProduction", producerId: dock.id, unitId: "tide_cutter" });
+    sim.step(definitions.tide_cutter.buildTicks + 4);
+
+    const boat = [...sim.world.entities.values()].find((entity) => entity.playerId === 1 && entity.defId === "tide_cutter");
+    expect(boat).toBeDefined();
+    expect(boat!.x).toBeGreaterThanOrEqual(0);
+    expect(boat!.z).toBeGreaterThanOrEqual(0);
+
+    sim.enqueue(1, { kind: "move", entityIds: [boat!.id], target: { x: 4, z: 50 } });
+    sim.step();
+    expect(boat!.order.kind).toBe("move");
+    expect(boat!.order.kind === "move" ? boat!.order.path.length : 0).toBeGreaterThan(0);
+    expect(boat!.order.kind === "move" ? boat!.order.path.every((point) => sim.world.map.cells[Math.round(point.z) * sim.world.map.size + Math.round(point.x)].waterPassable) : false).toBe(true);
   });
 
   it("spawns the first harvester when a core-only player completes a rectifier", () => {

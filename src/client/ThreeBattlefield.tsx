@@ -30,6 +30,7 @@ import {
   visualDamageEffect,
   visualReloadReadiness,
   visualInfantryFootfall,
+  isCameraShakeEvent,
   visualSteeringPoint,
   visualTrackTreadMotion,
   visualMovementBlend as smoothVisualMovementBlend,
@@ -45,6 +46,7 @@ type Props = {
   feedback: VisualFeedbackSettings;
   onWorldClick: (button: "primary" | "secondary", position: Vec2, entity?: Entity, additive?: boolean) => void;
   onBoxSelect: (ids: EntityId[], additive: boolean) => void;
+  onRenderError?: (error: unknown) => void;
 };
 
 export type VisualFeedbackSettings = {
@@ -90,11 +92,19 @@ const GRAYBOX_LABELS: Partial<Record<DefinitionId | "silt_vein", string>> = {
   tech_foundry: "科技所",
   relay_pylon: "电网柱",
   cutoff_tower: "防御塔",
+  flak_tower: "防空塔",
+  missile_tower: "导弹塔",
   vector_team: "步兵",
   anchor_squad: "反甲兵",
+  military_dog: "军犬",
+  magnetic_soldier: "磁电兵",
+  machine_gunner: "机枪兵",
+  missile_trooper: "导弹兵",
   line_skiff: "轻型车",
   mantle_tank: "坦克",
   bulwark_car: "重型车",
+  sky_lancer: "战机",
+  tide_cutter: "潮汐艇",
   silt_harvester: "采集车",
   silt_vein: "矿脉",
 };
@@ -206,7 +216,7 @@ type HarvesterWorkCue = {
   phaseOffset: number;
 };
 
-export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidanceFocus, feedback, onWorldClick, onBoxSelect }: Props) {
+export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidanceFocus, feedback, onWorldClick, onBoxSelect, onRenderError }: Props) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<Runtime | null>(null);
   const latestSnapshot = useRef(snapshot);
@@ -226,13 +236,29 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
     buildTerrain(runtime, map);
     renderTerrainProps(runtime, map);
     void runtime.assetLibrary.loadManifest();
+    let renderFailed = false;
+    const failRender = (error: unknown) => {
+      if (renderFailed) return;
+      renderFailed = true;
+      runtime.renderer.setAnimationLoop(null);
+      onRenderError?.(error);
+    };
     const animate = () => {
-      animateEntityPoses(runtime, performance.now());
-      runtime.renderer.render(runtime.scene, runtime.camera);
+      if (renderFailed) return;
+      try {
+        animateEntityPoses(runtime, performance.now());
+        runtime.renderer.render(runtime.scene, runtime.camera);
+      } catch (error) {
+        failRender(error);
+      }
     };
     runtime.renderer.setAnimationLoop(animate);
 
     const resize = () => resizeRuntime(runtime, mount);
+    const contextLost = (event: Event) => {
+      event.preventDefault();
+      failRender("浏览器 WebGL 上下文丢失");
+    };
     const keydown = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
       const amount = event.shiftKey ? 8 : 4;
@@ -247,9 +273,11 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
     resize();
     window.addEventListener("resize", resize);
     window.addEventListener("keydown", keydown);
+    runtime.renderer.domElement.addEventListener("webglcontextlost", contextLost);
     return () => {
       window.removeEventListener("resize", resize);
       window.removeEventListener("keydown", keydown);
+      runtime.renderer.domElement.removeEventListener("webglcontextlost", contextLost);
       runtime.renderer.setAnimationLoop(null);
       disposeGroup(runtime.terrain);
       disposeGroup(runtime.terrainProps);
@@ -263,7 +291,7 @@ export function ThreeBattlefield({ map, snapshot, selectedIds, blueprint, guidan
       mount.innerHTML = "";
       runtimeRef.current = null;
     };
-  }, [map]);
+  }, [map, onRenderError, snapshot.playerId]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
@@ -457,6 +485,7 @@ function buildTerrain(runtime: Runtime, map: GameMap) {
     rock: new THREE.MeshStandardMaterial({ color: 0x4d5652, roughness: 0.95 }),
     plateau: new THREE.MeshStandardMaterial({ color: 0x7f8c7d, roughness: 0.82 }),
     cliff: new THREE.MeshStandardMaterial({ color: 0x242b2d, roughness: 1 }),
+    tide: new THREE.MeshStandardMaterial({ color: 0x285d68, emissive: 0x0c242b, roughness: 0.42, metalness: 0.12 }),
   };
   for (let z = 0; z < MAP_SIZE; z += 1) {
     for (let x = 0; x < MAP_SIZE; x += 1) {
@@ -1702,7 +1731,7 @@ function applyCombatCameraFeedback(
   const hit = [...snapshot.recentEvents]
     .reverse()
     .find((event) => {
-      if ((event.kind !== "weaponFire" && event.kind !== "damage") || !event.targetId) return false;
+      if (!isCameraShakeEvent(event) || !event.targetId) return false;
       const target = entities.get(event.targetId);
       return target?.playerId === snapshot.playerId && snapshot.tick - event.tick <= 8;
     });
@@ -2526,11 +2555,22 @@ function makeBlueprintObject(defId: DefinitionId, valid: boolean) {
   return group;
 }
 
+const PLAYER_PALETTES = {
+  cyan: { color: 0x55d4bb, dark: 0x153f39, glow: 0x9fffee },
+  coral: { color: 0xe36b57, dark: 0x4c201a, glow: 0xffa18e },
+  gold: { color: 0xd8ae45, dark: 0x4a3812, glow: 0xffe2a0 },
+  violet: { color: 0x9a7de0, dark: 0x302452, glow: 0xd9c9ff },
+  lime: { color: 0x7fc95c, dark: 0x263c1b, glow: 0xc8ff9e },
+} as const;
+
+function paletteForEntity(entity: Entity) {
+  if (entity.colorId && entity.colorId in PLAYER_PALETTES) return PLAYER_PALETTES[entity.colorId];
+  return entity.playerId === 1 ? PLAYER_PALETTES.cyan : entity.playerId === 2 ? PLAYER_PALETTES.coral : PLAYER_PALETTES.lime;
+}
+
 function makeEntityObject(entity: Entity, selected: boolean, assetLibrary?: RuntimeGlbAssetLibrary) {
   const group = new THREE.Group();
-  const color = entity.playerId === 1 ? 0x55d4bb : entity.playerId === 2 ? 0xe36b57 : 0xbad5cc;
-  const dark = entity.playerId === 1 ? 0x153f39 : entity.playerId === 2 ? 0x4c201a : 0x374341;
-  const glow = entity.playerId === 1 ? 0x9fffee : entity.playerId === 2 ? 0xffa18e : 0xd3fff7;
+  const { color, dark, glow } = paletteForEntity(entity);
   if (entity.kind === "resource") {
     if (USE_GRAYBOX_VISUALS) {
       addGrayboxResourcePlaceholder(group);
@@ -2656,6 +2696,8 @@ function addGrayboxBuildingPlaceholder(
 function addGrayboxUnitPlaceholder(group: THREE.Group, entity: Entity, color: number, dark: number, glow: number) {
   if (entity.defId === "silt_vein") return;
   const def = definitions[entity.defId];
+  const isAir = def.domain === "air";
+  const isWater = def.domain === "water";
   const isPersonnel = def.armor === "personnel";
   const radius = isPersonnel ? 0.52 : Math.max(0.72, Math.min(1.22, def.footprint * 0.48));
   const height = isPersonnel ? 0.18 : 0.28;
@@ -2673,29 +2715,39 @@ function addGrayboxUnitPlaceholder(group: THREE.Group, entity: Entity, color: nu
     side: THREE.DoubleSide,
   });
   const body = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, height, 32), baseMaterial);
-  body.position.y = height * 0.5 + 0.06;
+  body.position.y = isAir ? 1.72 : height * 0.5 + 0.06;
   group.add(body);
 
   const rim = new THREE.Mesh(new THREE.RingGeometry(radius * 0.82, radius, 32), rimMaterial);
   rim.rotation.x = -Math.PI / 2;
-  rim.position.y = height + 0.08;
+  rim.position.y = isAir ? 1.72 : height + 0.08;
   rim.renderOrder = 6;
   group.add(rim);
 
   const front = new THREE.Mesh(new THREE.ConeGeometry(radius * 0.34, radius * 0.78, 3), rimMaterial.clone());
   front.rotation.x = -Math.PI / 2;
-  front.position.set(0, height + 0.13, -radius * 0.78);
+  front.position.set(0, isAir ? 1.84 : height + 0.13, -radius * 0.78);
   front.renderOrder = 7;
   group.add(front);
 
   const label = makeGrayboxTextSprite(grayboxLabelFor(entity.defId), {
-    background: isPersonnel ? "#263536" : "#111719",
+    background: isAir ? "#1f2940" : isWater ? "#163b4a" : isPersonnel ? "#263536" : "#111719",
     color: "#f6fbf8",
     width: isPersonnel ? 2.1 : 2.55,
     height: 0.62,
   });
-  label.position.set(0, isPersonnel ? 0.78 : 0.92, 0);
+  label.position.set(0, isAir ? 2.55 : isPersonnel ? 0.78 : 0.92, 0);
   group.add(label);
+
+  if (isAir || isWater) {
+    const shadow = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.55, radius * 0.82, 24),
+      new THREE.MeshBasicMaterial({ color: glow, transparent: true, opacity: isWater ? 0.24 : 0.32, depthWrite: false, side: THREE.DoubleSide }),
+    );
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.04;
+    group.add(shadow);
+  }
 }
 
 function addGrayboxResourcePlaceholder(group: THREE.Group) {
@@ -2937,7 +2989,7 @@ function addVehicleMotionRig(group: THREE.Group, entity: Entity) {
   if (entity.kind !== "unit" || entity.defId === "silt_vein") return;
   const def = definitions[entity.defId];
   if (def.armor === "personnel") return;
-  const color = entity.playerId === 2 ? 0xff806a : 0x7dfff2;
+  const color = paletteForEntity(entity).glow;
   const railMaterial = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.34, depthWrite: false });
   const padMaterial = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.58, depthWrite: false });
 
@@ -2984,7 +3036,7 @@ function addUnitActionRig(group: THREE.Group, entity: Entity, trim: THREE.Materi
     const z = entity.defId === "anchor_squad" ? -0.58 : -0.48;
     const count = entity.defId === "anchor_squad" ? 3 : 4;
     const footMaterial = new THREE.MeshBasicMaterial({
-      color: entity.playerId === 2 ? 0xffa08d : 0xa6fff7,
+      color: paletteForEntity(entity).glow,
       transparent: true,
       opacity: 0,
       depthWrite: false,
@@ -3011,7 +3063,7 @@ function addUnitActionRig(group: THREE.Group, entity: Entity, trim: THREE.Materi
 
   if (entity.defId === "silt_harvester") {
     const pulseMaterial = new THREE.MeshBasicMaterial({
-      color: entity.playerId === 2 ? 0xffb09a : 0x9fffee,
+      color: paletteForEntity(entity).glow,
       transparent: true,
       opacity: 0.42,
       blending: THREE.AdditiveBlending,
@@ -3081,7 +3133,7 @@ function addUnitFacingCue(group: THREE.Group, entity: Entity, trim: THREE.Materi
   const isPersonnel = def?.armor === "personnel";
   const width = Math.max(0.62, Math.min(1.55, (def?.footprint ?? 1.2) * 0.62));
   const y = isPersonnel ? 1.08 : 0.92;
-  const frontMaterial = new THREE.MeshBasicMaterial({ color: entity.playerId === 2 ? 0xffd0c4 : 0xc9fffa, transparent: true, opacity: 0.96, depthWrite: false });
+  const frontMaterial = new THREE.MeshBasicMaterial({ color: paletteForEntity(entity).glow, transparent: true, opacity: 0.96, depthWrite: false });
   const spine = addBox(group, width * (isPersonnel ? 0.44 : 0.7), 0.06, isPersonnel ? 0.78 : 0.58, 0, y, isPersonnel ? -0.43 : -0.56, accent);
   spine.renderOrder = 6;
   const nose = new THREE.Mesh(new THREE.ConeGeometry(width * (isPersonnel ? 0.28 : 0.34), isPersonnel ? 0.58 : 0.72, 3), frontMaterial);
@@ -3113,10 +3165,10 @@ function addUnitMotionCue(group: THREE.Group, entity: Entity) {
   if (entity.kind !== "unit" || entity.defId === "silt_vein") return;
   const def = definitions[entity.defId];
   const width = Math.max(0.48, Math.min(1.8, def.footprint * 0.72));
-  const color = entity.playerId === 2 ? 0xff7c67 : 0x81fff1;
+  const color = paletteForEntity(entity).glow;
   const material = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0, depthWrite: false });
   const trail = new THREE.Mesh(new THREE.BoxGeometry(width, 0.035, def.armor === "personnel" ? 0.62 : 1.05), material);
-  trail.position.set(0, 0.16, def.armor === "personnel" ? 0.48 : 0.76);
+  trail.position.set(0, def.domain === "air" ? 1.72 : 0.16, def.armor === "personnel" ? 0.48 : 0.76);
   trail.renderOrder = 5;
   trail.visible = false;
   trail.userData.motionCue = true;
@@ -3157,7 +3209,7 @@ function addLowHealthMarker(group: THREE.Group, critical: boolean) {
 function addHitReactFlash(group: THREE.Group, entity: Entity, def: (typeof definitions)[DefinitionId] | undefined) {
   const radius = Math.max(0.78, (def?.footprint ?? (entity.kind === "unit" ? 1.2 : 2)) * 0.52);
   const material = new THREE.MeshBasicMaterial({
-    color: entity.playerId === 1 ? 0x9fffee : entity.playerId === 2 ? 0xffb09d : 0xf6d47b,
+    color: paletteForEntity(entity).glow,
     transparent: true,
     opacity: 0,
     blending: THREE.AdditiveBlending,

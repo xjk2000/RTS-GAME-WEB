@@ -1,6 +1,10 @@
-import type { DefinitionId, Entity, Vec2 } from "../simulation/types";
+import type { DefinitionId, Entity, SimEvent, Vec2 } from "../simulation/types";
 
-type UnitMotionId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "silt_harvester">;
+export function isCameraShakeEvent(event: Pick<SimEvent, "kind">) {
+  return event.kind === "superweaponImpact";
+}
+
+type UnitMotionId = Extract<DefinitionId, "vector_team" | "anchor_squad" | "line_skiff" | "mantle_tank" | "bulwark_car" | "sky_lancer" | "tide_cutter" | "silt_harvester">;
 
 export type VisualMotionProfile = {
   bodyTurnBlend: number;
@@ -65,6 +69,8 @@ const unitMotionProfiles: Record<UnitMotionId, VisualMotionProfile> = {
   line_skiff: { bodyTurnBlend: 0.24, turretTurnBlend: 0.24, turnLeanScale: 6.6, locomotionRhythm: 1.34, cornerSlowdown: 0.14, cornerLookaheadCells: 0.86 },
   mantle_tank: { bodyTurnBlend: 0.12, turretTurnBlend: 0.34, turnLeanScale: 10.5, locomotionRhythm: 0.72, cornerSlowdown: 0.24, cornerLookaheadCells: 1.12 },
   bulwark_car: { bodyTurnBlend: 0.09, turretTurnBlend: 0.09, turnLeanScale: 12.5, locomotionRhythm: 0.52, cornerSlowdown: 0.32, cornerLookaheadCells: 1.28 },
+  sky_lancer: { bodyTurnBlend: 0.2, turretTurnBlend: 0.28, turnLeanScale: 4.2, locomotionRhythm: 1.1, cornerSlowdown: 0.04, cornerLookaheadCells: 0.42 },
+  tide_cutter: { bodyTurnBlend: 0.18, turretTurnBlend: 0.24, turnLeanScale: 6.2, locomotionRhythm: 1.18, cornerSlowdown: 0.1, cornerLookaheadCells: 0.82 },
   silt_harvester: { bodyTurnBlend: 0.1, turretTurnBlend: 0.1, turnLeanScale: 10.8, locomotionRhythm: 0.58, cornerSlowdown: 0.26, cornerLookaheadCells: 1.18 },
 };
 
@@ -396,6 +402,8 @@ function isUnitMotionId(defId: Entity["defId"]): defId is UnitMotionId {
     defId === "line_skiff" ||
     defId === "mantle_tank" ||
     defId === "bulwark_car" ||
+    defId === "sky_lancer" ||
+    defId === "tide_cutter" ||
     defId === "silt_harvester"
   );
 }

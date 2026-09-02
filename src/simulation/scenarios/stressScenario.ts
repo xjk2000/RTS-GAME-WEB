@@ -48,7 +48,7 @@ export type StressScenarioReport = {
     totalUnits: number;
   };
   economySamples: StressEconomySample[];
-  survivors: Record<PlayerId, StressPlayerSummary>;
+  survivors: Record<number, StressPlayerSummary>;
   diagnostics: DiagnosticsSnapshot;
   measurement: {
     totalSimulatedTicks: number;

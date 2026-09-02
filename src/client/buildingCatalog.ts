@@ -3,7 +3,7 @@ import { TICKS_PER_SECOND, type DefinitionId, type Entity } from "../simulation/
 
 export type BuildingCatalogId = Extract<
   DefinitionId,
-  "core_hub" | "rectifier" | "power_array" | "barracks_pod" | "assembly_dock" | "watch_spire" | "tech_foundry" | "relay_pylon" | "cutoff_tower"
+  "core_hub" | "rectifier" | "power_array" | "barracks_pod" | "assembly_dock" | "watch_spire" | "tech_foundry" | "relay_pylon" | "cutoff_tower" | "flak_tower" | "missile_tower"
 >;
 
 export type BuildingCatalogEntry = {
@@ -50,6 +50,8 @@ export const buildingCatalogOrder = [
   "tech_foundry",
   "relay_pylon",
   "cutoff_tower",
+  "flak_tower",
+  "missile_tower",
 ] as const satisfies readonly BuildingCatalogId[];
 
 export const buildingCatalog: Record<BuildingCatalogId, BuildingCatalogEntry> = {
@@ -170,7 +172,7 @@ export const buildingCatalog: Record<BuildingCatalogId, BuildingCatalogEntry> = 
       riskTell: "被摧毁会让高级科技链失去前置，视野和预警能力下降。",
     },
     counterplay: "骚扰它可以压低玩家对来袭波次的提前量。",
-    uiCues: ["雷达视野", "敌袭预警", "科技前置"],
+    uiCues: ["雷达视野", "敌袭预警", "高级步兵解锁", "科技前置"],
     acceptance: ["视野更远", "作为构型所前置", "侧栏显示指挥类别"],
   },
   tech_foundry: {
@@ -232,6 +234,46 @@ export const buildingCatalog: Record<BuildingCatalogId, BuildingCatalogEntry> = 
     counterplay: "可被重装拆除；低电时射速下降。",
     uiCues: ["防御武器", "射程圈", "低电射速"],
     acceptance: ["射程边界稳定", "开火事件驱动 VFX", "低电射速缩放"],
+  },
+  flak_tower: {
+    id: "flak_tower",
+    role: "防空",
+    loop: "空域拒止",
+    icon: "tower",
+    stage: "M2-M3",
+    milestone: "M2–M3：防空与空域控制",
+    decision: "用专门防空火力封锁低空航线，保护矿线和产线。",
+    timing: "望标塔完成后建造，发现敌方战机或准备争夺空域时优先部署。",
+    silhouette: "双联拦截炮头 + 低矮塔身 + 空域警戒环。",
+    clarity: {
+      battlefieldRole: "专门防空节点：只打空中目标，单位成本低但对地面部队威胁有限。",
+      placementRule: "放在基地核心、矿线和产线之间，覆盖空军可能切入的航线。",
+      instantRead: "双联炮头和向上发射槽明显区别于地面截流塔，远景也能读出防空职责。",
+      riskTell: "没有空中目标时价值有限，容易被地面重装绕开。",
+    },
+    counterplay: "用地面部队拆塔，或绕开防空覆盖区进行突袭。",
+    uiCues: ["防空专用", "只打空军", "射程圈"],
+    acceptance: ["能锁定空军", "不能攻击地面", "低电时射速下降"],
+  },
+  missile_tower: {
+    id: "missile_tower",
+    role: "综合防御",
+    loop: "远程拦截",
+    icon: "tower",
+    stage: "M3-Demo",
+    milestone: "M3：综合防区",
+    decision: "用高耗电和高成本换取同时覆盖地面与空中的远程火力。",
+    timing: "构型所完成后作为基地关键点防守，不适合开局铺满。",
+    silhouette: "高位导弹舱 + 旋转基座 + 追迹灯带。",
+    clarity: {
+      battlefieldRole: "综合防区核心：同时威胁地面和空中单位，但射速较慢。",
+      placementRule: "放在主控或科技区后方，覆盖关键入口而不是单独顶在前线。",
+      instantRead: "高位导弹舱和追迹灯带区别于专用防空塔，远景也能读出综合防区职责。",
+      riskTell: "高耗电会拖慢整个基地，断电时必须及时补发电阵列。",
+    },
+    counterplay: "用重装拆防或集中火力快速击毁，逼迫玩家承担高耗电风险。",
+    uiCues: ["地空双用", "高耗电", "远程拦截"],
+    acceptance: ["能攻击地面", "能攻击空军", "科技前置清楚"],
   },
 };
 
